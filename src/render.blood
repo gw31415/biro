@@ -1,7 +1,41 @@
 namespace biro
 
-// Scan printable ASCII, TAB and LF in blocks. High nibble selects
-// bit 1 for 00–0F, bit 2 for 10–1F and non-ASCII, bit 4 for DEL.
+priv fn bidi(n: u32) -> bool {
+    n == 0x61C || n == 0x200E || n == 0x200F ||
+        (n >= 0x202A && n <= 0x202E) || (n >= 0x2066 && n <= 0x2069)
+}
+
+// Decode only C1 and Bidi_Control candidates. Other invalid bytes escape individually.
+priv fn unsafe_scalar(data: [u8], at: u64) -> Option<std.text.Decoded> {
+    let b = data[at]
+    if b != 194 && b != 216 && b != 226 { return .None }
+    let d = std.bytes.decode_utf8_at(data, at) ?? return .None
+    let n: u32 = d.c
+    if n <= 159 || bidi(n) { .Some(d) } else { .None }
+}
+
+// SIMD nibble intersection flags C0 except LF/TAB, DEL, C2/E2 and D8.
+// Use only on validated UTF-8. The latter three are lead bytes.
+priv fn clean(data: [u8]) -> bool {
+    let lo: [u8; 16] = [3,3,11,3,3,3,3,3,19,2,2,3,3,3,3,7]
+    let hi: [u8; 16] = [1,2,0,0,0,0,0,4,0,0,0,0,8,16,8,0]
+    if !std.bytes.is_valid_utf8(data) { return false }
+    let i: u64 = 0
+    while i < data.len() {
+        i = std.bytes.find_stop_nibble(data, i, data.len(), lo, hi)
+        if i == data.len() { break }
+        if data[i] < 128 {
+            if data[i] != 13 || i + 1 == data.len() || data[i + 1] != 10 { return false }
+            i += 2
+        } else {
+            if unsafe_scalar(data, i).is_some() { return false }
+            i += 1
+        }
+    }
+    true
+}
+
+// Slow path for mixed/invalid input. Advance only at scalar boundaries.
 priv fn safe_end(data: [u8], from: u64) -> u64 {
     let lo: [u8; 16] = [3,3,3,3,3,3,3,3,3,2,2,3,3,3,3,7]
     let hi: [u8; 16] = [1,2,0,0,0,0,0,4,2,2,2,2,2,2,2,2]
@@ -17,62 +51,61 @@ priv fn safe_end(data: [u8], from: u64) -> u64 {
             if data[i] < 128 { break }
         }
         let size = std.bytes.utf8_step(data, i) ?? 0
-        if size == 0 || (data[i] == 194 && data[i + 1] < 160) { break }
+        if size == 0 || unsafe_scalar(data, i).is_some() { break }
         i += size
     }
     i
 }
 
-pub fn eligible(data: [u8]) -> bool {
-    data.len() > 0 && safe_end(data, 0) == data.len()
-}
-
-/// Append complete scalars and CRLF pairs. Resubmit data[consumed..] next time.
-pub fn escape_chunk(data: [u8], final_chunk: bool, mut out: std.bytes.Bytes) -> u64 {
+priv fn complete_prefix(data: [u8], final_chunk: bool) -> u64 {
     let n = data.len()
-    if !final_chunk && n > 0 {
-        n = if data[n - 1] == 13 { n - 1 } else { std.bytes.utf8_safe_prefix_len(data, n) }
-    }
-    let i: u64 = 0
-    while i < n {
-        let stop = safe_end(data[0..n], i)
-        if stop > i { out.push_bytes(data[i..stop]) }
-        if stop == n { break }
-        if data[stop] == 194 && stop + 1 < n && data[stop + 1] >= 128 && data[stop + 1] < 160 {
-            out.push_str("\\u{")
-            out.push_hex(data[stop + 1].to_u64(), 2, .Upper)
-            out.push_byte(125)
-            i = stop + 2
-        } else {
-            out.push_str("\\x")
-            out.push_hex(data[stop].to_u64(), 2, .Upper)
-            i = stop + 1
-        }
-    }
-    n
+    if final_chunk || n == 0 { return n }
+    if data[n - 1] == 13 { n - 1 } else { std.bytes.utf8_safe_prefix_len(data, n) }
 }
 
-/// Only called on eligible input with spans validated against that input.
-pub fn render(data: [u8], spans: Vec<Span>, mut out: std.bytes.Bytes) {
-    let i: u64 = 0
-    for span in spans {
-        let start = span.start.to_u64()
-        let end = span.end.to_u64()
-        if start > i { out.push_bytes(data[i..start]) }
-        match span.kind {
-            .Declaration => out.push_str("\x1b[32m"),
-            .Deprecated => out.push_str("\x1b[31m"),
-            .Keyword => out.push_str("\x1b[35m"),
-            .String => out.push_str("\x1b[33m"),
-            .Number => out.push_str("\x1b[36m"),
-            .Function => out.push_str("\x1b[34m"),
-            .Type => out.push_str("\x1b[1;34m"),
-            .Comment => out.push_str("\x1b[2m"),
-            .Plain | .Operator => {},
-        }
-        out.push_bytes(data[start..end])
-        out.push_str("\x1b[0m")
-        i = end
+priv fn escape_one(data: [u8], at: u64, mut out: std.bytes.Bytes) -> u64 {
+    if unsafe_scalar(data, at) is .Some(d) {
+        let n: u32 = d.c
+        out.push_str("\\u{")
+        out.push_hex(n.to_u64(), 2, .Upper)
+        out.push_byte(125)
+        return at + d.len
     }
-    if i < data.len() { out.push_bytes(data[i..data.len()]) }
+    out.push_str("\\x")
+    out.push_hex(data[at].to_u64(), 2, .Upper)
+    at + 1
+}
+
+// Emit safe runs directly. Batch small runs on mixed input to bound write calls.
+priv fn stream(data: [u8], mut out: std.bytes.Bytes) -> bool
+    needs { std.sys.Stdio } fails { std.sys.IoError } {
+    if data.len() == 0 { return true }
+    if clean(data) { return write_output(data)? }
+    stream_mixed(data, mut out)?
+}
+
+priv fn stream_mixed(data: [u8], mut out: std.bytes.Bytes) -> bool
+    needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let i: u64 = 0
+    while i < data.len() {
+        let stop = safe_end(data, i)
+        if stop - i >= 256 || (out.is_empty() && stop > i) {
+            if !out.is_empty() {
+                if !write_output(out)? { return false }
+                out.clear()
+            }
+            if !write_output(data[i..stop])? { return false }
+        } else if stop > i { out.push_bytes(data[i..stop]) }
+        if stop == data.len() { break }
+        i = escape_one(data, stop, mut out)
+        if out.len() >= READ_SIZE {
+            if !write_output(out)? { return false }
+            out.clear()
+        }
+    }
+    if !out.is_empty() {
+        if !write_output(out)? { return false }
+        out.clear()
+    }
+    true
 }

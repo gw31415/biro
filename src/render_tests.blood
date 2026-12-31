@@ -1,5 +1,19 @@
 namespace biro
 
+priv fn eligible(data: [u8]) -> bool {
+    data.len() > 0 && clean(data)
+}
+
+priv fn escape_chunk(data: [u8], final_chunk: bool, mut out: std.bytes.Bytes) -> u64 {
+    let n = complete_prefix(data, final_chunk)
+    let scratch = std.bytes.Bytes.new()
+    provide { std.sys.Stdio.Capture } {
+        assert stream(data[0..n], mut scratch) ?? false
+        out.push_bytes(std.sys.Stdio.Capture.stdout_bytes())
+    }
+    n
+}
+
 priv fn expect_chunks(input: [u8], expected: str) {
     for split in 0..=input.len() {
         let out = std.bytes.Bytes.new()
@@ -37,14 +51,9 @@ test "eligibility rejects every control except permitted whitespace" {
     }
 }
 
-test "fixed SGR, pinned legend, red wins and final token resets" {
-    let text = "+-abcd efgh"
-    let data: Vec<u32> = [
-        0,0,1,5,1, 0,1,1,5,17, 0,1,1,7,0, 0,1,1,14,0, 0,1,1,1,0,
-        0,1,1,2,0, 0,2,1,17,0, 0,1,1,5,0, 0,1,1,3,0, 0,1,1,0,0,
-    ]
-    let spans = decode_spans(text, data) ?? []
-    let out = std.bytes.Bytes.new()
-    render(text, spans, mut out)
-    assert (out.to_str() ?? "") == "\x1b[32m+\x1b[0m\x1b[31m-\x1b[0m\x1b[1;34ma\x1b[0m\x1b[34mb\x1b[0m\x1b[35mc\x1b[0m\x1b[33md\x1b[0m ef\x1b[36mg\x1b[0m\x1b[2mh\x1b[0m"
+test "Bidi_Control escapes are independent of read boundaries" {
+    expect_chunks("a\u{61C}\u{200E}\u{200F}\u{202A}\u{202E}\u{2066}\u{2069}é🚀",
+        "a\\u{61C}\\u{200E}\\u{200F}\\u{202A}\\u{202E}\\u{2066}\\u{2069}é🚀")
+    assert eligible("\u{200D}\u{202F}\u{2065}\u{206A}💻")
+    assert !eligible("X\u{202C}Y")
 }

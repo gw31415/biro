@@ -20,6 +20,7 @@ def run(cmd, *paths, stdout=subprocess.PIPE, data=b"", code=0):
 
 
 with tempfile.TemporaryDirectory() as folder:
+    env["XDG_CONFIG_HOME"] = str(Path(folder).resolve())
     old, new = (Path(folder) / name for name in ("old file.rs", "new file.rs"))
     old.write_text("let x = 1;\n")
     new.write_text("let x = 2;\n")

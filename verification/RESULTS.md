@@ -1,6 +1,71 @@
 # biro 0.1.0 の検証
 
-## 直接リンク版 5d91739 の結果
+## 現行版の再現手順
+
+[ビルド環境](../README.md)を準備し、リポジトリ直下で実行する。Python の assert は有効にしておく。
+
+```sh
+make all
+make check
+make test
+```
+
+`make check` は Blood の型検査と lint、`make test` は Blood の単体試験、Rust の[表示モジュール単独の試験](../cache/view.rs)、言語資産がなくても実行できる [CLI 試験](cli.py)を行う。旧新の本文復元、行数と区間の矛盾、改行なしの注記、幅指定と端末幅、書記素、制御文字、予算超過、パイプ切断を検査する。
+
+### 実際の言語資産を使う試験
+
+以下は空のデータ領域を作る例。kakehashi 1.1.0 の CLI を使い、導入から測定まで同じシェルで実行する。
+
+```sh
+export KAKEHASHI_DATA_DIR="$(mktemp -d)"
+for lang in rust python javascript typescript go cpp bash make; do
+    kakehashi language install "$lang" || exit 1
+done
+make integration
+make bench
+```
+
+`make integration` は [CLI 結合試験](cli.py)（`--real`）と[キャッシュ試験](cache.py)を行う。言語判定、改名、共通行の左右別の色、差分パーサなしの表示、テーマ、外部コマンドの不使用、破損キャッシュの再生成と並行書き込みなどを確認する。`make bench` は[単体測定](bench.py)で出力を照合してから、出力先を /dev/null にして起動から終了までを測る。任意の [fish 関数の試験](fish.py)には fish と GNU diff を用意する。
+
+```sh
+python3 -B verification/fish.py
+```
+
+### 基準版との比較
+
+[比較スクリプト](../research/latency/view.py)には異なる実行ファイルを二つ渡す。旧版 `5025056` のみ差分パーサと当時の配布資産を必要とする。上の言語資産に加え、Linux では GNU time、macOS ではシステムの time を使う。
+
+```sh
+kakehashi language install diff
+work="$(mktemp -d)"
+git archive 5025056 | tar -x -C "$work"
+make -C "$work" install PREFIX="$work/old"
+python3 -B research/latency/view.py "$work/old/bin/biro" "$PWD/build/bin/biro" -n 21 > "$work/view.json"
+```
+
+各回にプロセスを起動し、実行順を変える。ファイルと標準入力、無色と着色、クエリキャッシュの再利用と空の状態を区別する。OS のページキャッシュは消去しない。パイプで先頭バイトと終了までの時間の中央値・p95 を取り、大きいファイルでは /dev/null への処理量も記録する。最大 RSS は出力を検査する別の実行で測る。左右表示は現行版だけを測り、無色一列の `cat` は素通しの参考値とする。端末の描画時間は含まない。
+
+### Linux x86-64 の測定結果
+
+Linux 6.18.64、Python 3.12.14、乱数シード 42 で 32 条件を各 21 回測定した。実行ファイルの SHA-256 の先頭 12 桁は基準版が `e0e459a599d8`、現行版が `43648e857de5`。以下はファイル入力からパイプへ着色出力し、起動から終了までを測った時間（中央値 / p95、ms）。左右表示は `-y -W 120` を指定した。
+
+| 入力 | クエリキャッシュ | 基準版 5025056 | 現行版 |
+|---|---|---:|---:|
+| Rust 25 B | 再利用 | 4.81 / 8.18 | 4.86 / 8.66 |
+| 差分 79 B、自動判定 | 再利用 | 6.15 / 7.10 | 5.24 / 7.52 |
+| 差分 79 B、自動判定 | 空 | 67.95 / 77.78 | 64.50 / 73.22 |
+| 差分 79 B、左右表示 | 再利用 | — | 4.89 / 6.25 |
+| 差分 79 B、左右表示 | 空 | — | 65.40 / 75.63 |
+| Rust 追加 1,000 行、12,037 B | 再利用 | 21.59 / 29.85 | 14.96 / 17.13 |
+| Rust 追加 1,000 行、12,037 B | 空 | 82.50 / 97.54 | 72.97 / 81.29 |
+
+短い Rust の中央値は 0.05 ms 増えた。79 B の自動判定では中央値は下がったが、再利用時の p95 は上がった。キャッシュが空だと初回のクエリ解析が必要で、現行版でも同じ差分の中央値は 64.50 ms だった。1,000 行追加の再利用時は先頭バイトまでの中央値が 20.80 → 14.67 ms、別実行の最大 RSS が 8,896 → 7,456 KiB だった。
+
+日本語と ASCII を含む 8 MiB の UTF-8 ファイルを無色一列で /dev/null に出力した場合、終了までの中央値 / p95 は基準版 16.43 / 18.06 ms、現行版 4.01 / 5.05 ms、`cat` 2.13 / 2.80 ms。現行版の処理量の中央値は 1,997 MiB/s だった。
+
+## 過去の直接リンク版 5d91739 の結果
+
+以下の試験数、配布物、性能は各見出しの旧実装に限る。
 
 ### Linux x86-64
 
@@ -18,28 +83,12 @@ Developer ID で署名した実行ファイルの厳格な署名検証が通っ�
 
 追加試験では、読み取り専用のファイル記述子を標準出力に指定すると、stderr にエラーを表示して終了値 1 を返した。信頼しない作業ディレクトリに同じ言語資産へのシンボリックリンクを置き、`KAKEHASHI_DATA_DIR=.` と `HOME=.` を個別に試すと、どちらも警告を出し、入力と完全に一致する無色の本文を出力して終了値 0 を返した。対照として一時ディレクトリの絶対パスを `HOME` に指定すると、本文に色が付き、stderr は空だった。
 
-## 現行版の再現手順
-
-[ビルド環境と言語の準備](../README.md)に従い、リポジトリ直下で実行する。言語資産を共有する場合は導入から測定まで `KAKEHASHI_DATA_DIR` に同じ絶対パスを指定する。
-
-```sh
-make
-make check
-make test
-make integration
-make bench
-```
-
-- [CLI 試験](cli.py) は引数、入力上限、無色時の可視化、設定やパーサの異常、入出力を検査する。`--real` では端末、言語判定、埋め込み、外部コマンドの不使用、解析中のシグナルも確認する。
-- [キャッシュ試験](cache.py) は再利用、破損時の再生成、更新、並行書き込み、権限、既定の保存先を調べる。Python の assert を有効にする。
-- [単体の時間測定](bench.py) は各入力の本文と必要な色を確認後、標準出力を /dev/null に向けてプロセスの起動から終了までを測る。旧版と比較する場合は[対にして測る手順](../research/latency/README.md)を使う。
-
 ## 過去の記録（外部 LSP 版）
 
 以下は同じ版番号を使っていた旧実装の記録。試験数、起動プロセス、所要時間、参照先のコードと手順はいずれも当時のもの。
 
 
-Linux x86-64、Blood 0.0.28、Clang 19、kakehashi 1.1.0 で確認。手順は [README](../README.md) に記載。
+Linux x86-64、Blood 0.0.28、Clang 19、kakehashi 1.1.0 で確認。
 
 - `blood check`、`blood lint` は指摘 0。`BLOOD_NO_VERDICT_CACHE=1 blood test --release --engine native` は 18 件中 18 件が成功。
 - [CLI のブラックボックス試験](cli.py) は 12 件が成功。実行ファイルを一時ディレクトリから呼び出し、制御文字、1 MiB 境界、TTY、異常応答、期限、割り込み、出力障害を確認。
@@ -65,9 +114,11 @@ Linux x86-64、Blood 0.0.28、Clang 19、kakehashi 1.1.0 で確認。手順は [
 
 ---
 
-### Language Injection の検証
+### 旧版の Language Injection の検証
 
-**結論**　kakehashi 1.1.0 が返す semantic tokens だけで差分記号と行内コードを色分けできた。標準の Diff クエリに、表示用のキャプチャ割り当てと拡張子別の注入クエリを加えた。行をまたぐ正確な旧新の構文解析は今回の方式の対象外。
+[旧配布資産](../research/auto-language/fixture/)を使う調査の記録。現行版の結合試験とは別に扱う。
+
+**当時の結論**　kakehashi 1.1.0 が返す semantic tokens だけで差分記号と行内コードを色分けできた。標準の Diff クエリに、表示用のキャプチャ割り当てと拡張子別の注入クエリを加えた。行をまたぐ正確な旧新の構文解析は今回の方式の対象外。
 
 ### 再現条件
 
@@ -124,7 +175,7 @@ mixed の行 5 は `+    let x = 2;`。実際の応答を抜粋する。
 ### 挙動を裏付けるソース
 
 - [標準の対応表](https://github.com/atusy/kakehashi/blob/v1.1.0/src/config/defaults.rs) では `diff.plus` と `diff.minus` の出力先が空。導入した Diff の標準 injections.scm は comment のみを指定していた。
-- [言語解決](https://github.com/atusy/kakehashi/blob/v1.1.0/src/language/injection/language.rs) は固定名、info string、`@injection.language` を扱う。追加実験では `#gsub!` による `.rs` → `rust` の明示的な変換でも注入できた。現行の配布クエリでは `#gsub!` で末尾名または拡張子を渡し、kakehashi に言語 ID の解決を任せた。
+- [言語解決](https://github.com/atusy/kakehashi/blob/v1.1.0/src/language/injection/language.rs) は固定名、info string、`@injection.language` を扱う。追加実験では `#gsub!` による `.rs` → `rust` の明示的な変換でも注入できた。当時の配布クエリでは `#gsub!` で末尾名または拡張子を渡し、kakehashi に言語 ID の解決を任せた。
 - [結合処理](https://github.com/atusy/kakehashi/blob/v1.1.0/src/analysis/semantic/parallel.rs) は言語名とパターン番号をキーにしている。ファイル・ハンクの境界はそのキーに含まれない。
 - [tree-sitter-diff の文法](https://github.com/tree-sitter-grammars/tree-sitter-diff/blob/3f1a49f4033c037654cae6c5826d0d4a447f53cc/grammar.js) では command を伴う block と、source 直下に並ぶ行で木の形が異なる。今回のクエリは後者を対象とする。
 

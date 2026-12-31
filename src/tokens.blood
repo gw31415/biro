@@ -1,23 +1,154 @@
 namespace biro
 
-// Slices cross the C ABI as pointer/length pairs. The call is synchronous
-// and retains no pointers. The return value counts u32 words, or -1 on error.
+// One synchronous call per eligible document. The service retains no pointers.
 extern service Kakehashi {
-    fn tokens(profile: [u8], language: [u8], name: [u8], text: [u8], mut words: [u32]) -> i64 = "biro_tokens"
+    fn tokens(language: [u8], name: [u8], text: [u8], mut words: [u32], mode: u64) -> i64 = "biro_tokens"
 }
 
-priv fn highlight(name: str, language: str, text: str) -> Option<Vec<Span>>
-    needs { std.sys.Process, std.sys.Fs, std.sys.Env, Kakehashi } {
-    if std.sys.Env.var_bytes("KAKEHASHI_DATA_DIR") is .Some(dir) {
-        let path = dir.to_str() ?? return .None
-        if !path.starts_with("/") { return .None }
-    }
-    let profile = profile_path()
-    if profile.is_empty() { return .None }
+priv const SPACES: u32 = 0xFFFFFFFF
+priv const NEWLINE: u32 = 0xFFFFFFFE
+priv const DIVIDER: u32 = 0xFFFFFFFD
+priv const OUTPUT_LIMIT: u64 = 16777216
 
-    // Nonempty, disjoint tokens occupy at least one source byte each.
-    let words: Vec<u32> = Vec.filled(text.len() * 5, 0)
-    let count = Kakehashi.tokens(profile, language, name, text, mut words)
-    if count < 0 || count.to_u64() > words.len() { return .None }
-    decode_spans(text, words[0..count.to_u64()])
+priv fn mode(options: Options, color: bool) -> u64 {
+    let flags = options.width
+    if color { flags += 65536 }
+    if options.explicit { flags += 131072 }
+    flags
+}
+
+priv fn capacity(n: u64, side: bool) -> u64 {
+    let runs = if side { 4 * n + 64 } else { n + 64 }
+    if runs > DOCUMENT_LIMIT { runs = DOCUMENT_LIMIT }
+    runs * 3
+}
+
+priv fn valid_style(style: u32) -> bool {
+    if style >= 0x40000000 { return false }
+    let kind = (style >> 24) & 3
+    let value = style & 0xFFFFFF
+    kind == 2 || (kind == 1 && value < 256) || (kind == 0 && value == 0)
+}
+
+priv fn sgr(style: u32, mut out: std.bytes.Bytes) {
+    out.push_str("\x1b[")
+    let sep = false
+    for bit in 0..4 {
+        if (style & (0x04000000u32 << bit.to_u32())) != 0 {
+            if sep { out.push_byte(59) }
+            out.push_byte(49 + bit.to_u8())
+            sep = true
+        }
+    }
+    let kind = (style >> 24) & 3
+    let value = style & 0xFFFFFF
+    if kind != 0 {
+        if sep { out.push_byte(59) }
+        if kind == 2 {
+            out.push_str("38;2;")
+            out.push_u64((value >> 16).to_u64())
+            out.push_byte(59)
+            out.push_u64(((value >> 8) & 255).to_u64())
+            out.push_byte(59)
+            out.push_u64((value & 255).to_u64())
+        } else if value < 8 {
+            out.push_u64(30 + value.to_u64())
+        } else {
+            out.push_str("38;5;")
+            out.push_u64(value.to_u64())
+        }
+    }
+    out.push_byte(109)
+}
+
+priv fn boundary(text: [u8], at: u64) -> bool {
+    at == text.len() || ((text[at] & 192) != 128 && !(at > 0 && text[at - 1] == 13))
+}
+
+// Ordinary plans partition the input exactly. Split plans may repeat context
+// and alternate sides. Each column must advance between rows and wrapped lines.
+priv fn output_size(text: [u8], words: [u32], side: bool, color: bool) -> Option<u64> {
+    if words.len() == 0 || words.len() % 3 != 0 || words.len() > capacity(text.len(), side) { return .None }
+    let split = side && words[words.len() - 3] == NEWLINE
+    let prefix = std.bytes.Bytes.with_capacity(32)
+    let left: u64 = 0
+    let right: u64 = 0
+    let second = false
+    let total: u64 = 0
+    let i: u64 = 0
+    while i < words.len() {
+        let op = words[i]
+        let n = words[i + 1].to_u64()
+        let style = words[i + 2]
+        total += n
+        if n == 0 || total > OUTPUT_LIMIT { return .None }
+        if op >= DIVIDER {
+            if !split || (op != SPACES && (n != 1 || style != 0)) { return .None }
+            if op == NEWLINE { second = false }
+            if op == DIVIDER {
+                if second { return .None }
+                second = true
+            }
+        } else {
+            let start = op.to_u64()
+            let end = start + n
+            if end > text.len() || !boundary(text, start) || !boundary(text, end) { return .None }
+            if split {
+                if second {
+                    if start < right { return .None }
+                    right = end
+                } else {
+                    if start < left { return .None }
+                    left = end
+                }
+                if std.bytes.find_byte3(text, start, end, 9, 10, 13) < end { return .None }
+            } else {
+                if start != left { return .None }
+                left = end
+            }
+        }
+        if style != 0 {
+            if !color || !valid_style(style) { return .None }
+            prefix.clear()
+            sgr(style, mut prefix)
+            total += prefix.len() + 4
+            if total > OUTPUT_LIMIT { return .None }
+        }
+        i += 3
+    }
+    if !split && left != text.len() { return .None }
+    .Some(total)
+}
+
+priv fn render(text: [u8], words: [u32], mut out: std.bytes.Bytes) {
+    let i: u64 = 0
+    while i < words.len() {
+        let op = words[i]
+        let n = words[i + 1].to_u64()
+        let style = words[i + 2]
+        if style != 0 { sgr(style, mut out) }
+        if op == SPACES { out.resize(out.len() + n, 32) }
+        else if op == NEWLINE { out.push_byte(10) }
+        else if op == DIVIDER { out.push_byte(124) }
+        else {
+            let at = op.to_u64()
+            out.push_bytes(text[at..at + n])
+        }
+        if style != 0 { out.push_str("\x1b[0m") }
+        i += 3
+    }
+}
+
+priv fn prepare(options: Options, color: bool, text: [u8], mut out: std.bytes.Bytes) -> bool
+    needs { Kakehashi } {
+    let side = options.width != 0
+    let words: Vec<u32> = Vec.filled(capacity(text.len(), side), 0)
+    let count = Kakehashi.tokens(options.language, name_hint(options.file), text, mut words, mode(options, color))
+    if count == 0 { return true }
+    if count < 0 || count.to_u64() > words.len() { return false }
+    let plan = words[0..count.to_u64()]
+    let .Some(n) = output_size(text, plan, side, color) else { return false }
+    out.reserve(n)
+    render(text, plan, mut out)
+    true
 }

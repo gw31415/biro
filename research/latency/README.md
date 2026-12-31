@@ -41,7 +41,7 @@ Linux では `DESTDIR` に配置した版、macOS では署名してインスト
 
 ### 再現手順
 
-[ビルド環境](../../README.md)を用意する。リポジトリ直下から旧版だけを別の作業ツリーに展開する。旧版のソースはそのままに、ビルド後の配布先へ現行の拡張クエリをコピーして条件を揃える。両方の実行ファイルから同じ Diff、Rust、Python のパーサとクエリを使えるようにする。
+[ビルド環境](../../README.md)を用意する。リポジトリ直下から測定時の両版を別々の作業ツリーに展開する。旧版のソースはそのままに、ビルド後の配布先へ保存した拡張クエリをコピーして条件を揃える。両方の実行ファイルから同じ Diff、Rust、Python のパーサとクエリを使えるようにする。
 
 ```sh
 set -e
@@ -52,19 +52,21 @@ done
 work=$(mktemp -d)
 git worktree add --detach "$work/child" 79a8f3b
 make -C "$work/child" native
-install -m644 runtime/queries/diff/injections.scm "$work/child/build/native/share/biro/queries/diff/injections.scm"
-make
+install -m644 research/auto-language/fixture/queries/diff/injections.scm "$work/child/build/native/share/biro/queries/diff/injections.scm"
+git worktree add --detach "$work/ffi" 5d91739
+make -C "$work/ffi"
 python3 -B research/latency/ffi.py \
-    "$work/child/build/native/bin/biro" build/bin/biro \
+    "$work/child/build/native/bin/biro" "$work/ffi/build/bin/biro" \
     -n 31 --seed 42 > "$work/pairs.json"
 printf '%s\n' "$work/pairs.json"
 git worktree remove "$work/child"
+git worktree remove "$work/ffi"
 ```
 
-[ffi.py](ffi.py) は旧版の子プロセス方式を `child`、現行版の直接呼び出しを `ffi` とする。プロファイルと拡張クエリの一致を確認し、各条件で予備の一組を除外する。以降は先に走らせる版の回数がほぼ等しくなるように順番を無作為化する。毎回 CLI を新規起動し、パイプ転送と終了までを含める。端末の描画時間は含まない。
+[ffi.py](ffi.py) は旧版の子プロセス方式を `child`、`5d91739` の直接呼び出しを `ffi` とする。プロファイルと拡張クエリの一致を確認し、各条件で予備の一組を除外する。以降は先に走らせる版の回数がほぼ等しくなるように順番を無作為化する。毎回 CLI を新規起動し、パイプ転送と終了までを含める。端末の描画時間は含まない。
 
 - `hit` は版ごとに予備実行で作ったクエリキャッシュを維持し、記録の内容と更新の有無を確認する。`new` は毎回空の保存先を使う。OS のページキャッシュは維持する。`off` は無色表示。
-- 各試行で終了値、stderr、着色済み出力の一致、SGR 除去後の本文、必要な色を検査する。JSON にはハッシュ、各組の実測値、中央値、p90 が入る。`median_saved_ms` は各組の「旧版 − 現行版」の中央値で、正なら現行版の所要時間が短い。
+- 各試行で終了値、stderr、着色済み出力の一致、SGR 除去後の本文、必要な色を検査する。JSON にはハッシュ、各組の実測値、中央値、p90 が入る。`median_saved_ms` は各組の「旧版 − 5d91739」の中央値で、正なら `5d91739` の所要時間が短い。
 - 比較対象には言語判定や解析処理の変更も含まれる。差全体からプロセス起動単独の費用は求められない。再測定時はホスト、ツールチェーン、言語資産を揃える。
 
 ## 埋め込みの並列化条件
@@ -176,7 +178,7 @@ Rust 初回の 90 パーセンタイルは同一ビルドの stdio が 195.38 ms
 
 ### 再現
 
-[プロジェクトのテスト手順](../../README.md) で言語資産を導入する。以下は Linux x86-64、GNU リンカ、Rust 1.98.0、Python 3.12 で実行した例。直接呼び出しのドライバは検証用チェックアウトに一時的に追加し、終了時に取り除く。
+旧 LSP 版の [measure.py](measure.py) は差分の旧新両方で Rust の `let` がキーワードになることを検査する。[現行版の準備手順](../../README.md)で Rust と Python を導入した後、同じデータ領域に `kakehashi language install diff` で Diff も導入する。以下は Linux x86-64、GNU リンカ、Rust 1.98.0、Python 3.12 で実行した例。直接呼び出しのドライバは検証用チェックアウトに一時的に追加し、終了時に取り除く。
 
 ```sh
 d=$(mktemp -d)

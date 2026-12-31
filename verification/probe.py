@@ -7,7 +7,7 @@ import subprocess
 import tempfile
 import threading
 
-RUNTIME = Path(__file__).resolve().parents[1] / "runtime"
+RUNTIME = Path(__file__).resolve().parents[1] / "research/auto-language/fixture"
 TYPES = ("namespace type class enum interface struct typeParameter parameter variable "
          "property enumMember event function method macro keyword modifier comment "
          "string number regexp operator decorator").split()

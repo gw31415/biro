@@ -16,6 +16,32 @@ REV = "6779bd5d362ad819315d0eac71042ceb931e1839"
 CRATE = "tree-sitter-0.27.2"
 DIGEST = "37b2bed8f39a73439f3b0b7ed8f452be5d2911b5e9da69d352ef113bb7448fb8"
 
+# The standalone layout tests and the static library use identical Unicode data.
+UNICODE = {
+    "unicode-segmentation": ("1.14.0", "8d309bcbf7a8c8c9b320728bfe9b8c49c0f177e26fd5bff47528db4cb7df8ddc"),
+    "unicode-width": ("0.2.3", "ca718471876992059f251e33aafc334346ada08042b7661dd1fe313a9bced557"),
+}
+VIEW_DEPS = "".join(f'{name} = "={version}"\n' for name, (version, _) in UNICODE.items())
+VIEW_LOCK = "".join(
+    f'\n[[package]]\nname = "{name}"\nversion = "{version}"\n'
+    'source = "registry+https://github.com/rust-lang/crates.io-index"\n'
+    f'checksum = "{checksum}"\n\n'
+    for name, (version, checksum) in UNICODE.items()
+)
+
+
+def test_view(stage):
+    # Exercise just the display module without enabling kakehashi's tests or
+    # fetching dev-dependencies. The regular build already fetched both crates.
+    package = 'name = "biro-view-tests"\nversion = "0.0.0"\n'
+    path = os.path.relpath(HERE/"view.rs", stage)
+    (stage/"Cargo.toml").write_text(
+        f'[package]\n{package}edition = "2024"\n[lib]\npath = "{path}"\n'
+        f'[dependencies]\n{VIEW_DEPS}')
+    (stage/"Cargo.lock").write_text(
+        f'version = 4\n[[package]]\n{package}dependencies = {json.dumps(list(UNICODE))}\n{VIEW_LOCK}')
+    subprocess.run(["cargo", "test", "--lib", "--locked", "--offline"], cwd=stage, check=True)
+
 
 def replace(path, old, new):
     data = path.read_text()
@@ -59,7 +85,7 @@ def prepare(stage):
     with tarfile.open(archive) as tar:
         tar.extractall(source, filter="data")
     archive.unlink()
-    # Blood indexes this legend directly. Review its mapping when upgrading.
+    # The default palette indexes this legend directly. Review its mapping when upgrading.
     legend = source / "src/analysis/semantic/legend.rs"
     if hashlib.sha256(legend.read_bytes()).hexdigest() != "0a578a028b8077839b8e0c324e9006edf5c3556aa33df3dac7a8e1e28669f84a":
         raise RuntimeError("review semantic token legend before updating kakehashi")
@@ -71,7 +97,7 @@ def prepare(stage):
     with tarfile.open(crate) as tar:
         tar.extractall(stage, filter="data")
     (stage / CRATE).rename(tree)
-    for name in ("native.rs", "filter.rs"):
+    for name in ("native.rs", "filter.rs", "palette.rs", "view.rs", "pair.rs", "patch.rs"):
         shutil.copyfile(HERE/name, source/"src"/name)
     # Compile only detection metadata into the CLI and prefilter impossible
     # first-line matches. Preserve kakehashi's syntax priority and real regexes.
@@ -103,8 +129,28 @@ def prepare(stage):
     replace(heuristic, "LazyLock::new(two_face::syntax::extra_newlines)",
             'LazyLock::new(|| syntect::dumps::from_uncompressed_data('
             'include_bytes!(concat!(env!("OUT_DIR"), "/syntax.bin"))).expect("validated syntax metadata"))')
-    replace(source/"Cargo.toml", "[dependencies]\n", '[dependencies]\nfancy-regex = "=0.16.2"\n')
-    replace(source/"Cargo.lock", ' "env_logger",\n "filetime",', ' "env_logger",\n "fancy-regex",\n "filetime",')
+    # Include dynamic injections in the same per-document load budget.
+    coordinator = source/"src/language/coordinator.rs"
+    replace(coordinator, "    language_registry: LanguageRegistry,",
+            "    pub(crate) loads: std::sync::atomic::AtomicUsize,\n"
+            "    language_registry: LanguageRegistry,")
+    replace(coordinator, "            language_registry: LanguageRegistry::new(),",
+            "            loads: Default::default(),\n"
+            "            language_registry: LanguageRegistry::new(),")
+    marker = "        // Warning: parser may not exist yet (dynamic discovery)"
+    replace(coordinator, marker, """        if self.loads.fetch_add(1, std::sync::atomic::Ordering::Relaxed) >= crate::MAX_LOADS {
+            return LanguageLoadResult::default();
+        }
+""" + marker)
+
+    replace(source/"Cargo.toml", "[dependencies]\n",
+            '[dependencies]\nfancy-regex = "=0.16.2"\nlibc = "0.2"\n' + VIEW_DEPS)
+    lock = source/"Cargo.lock"
+    replace(lock, ' "env_logger",\n "filetime",', ' "env_logger",\n "fancy-regex",\n "filetime",')
+    replace(lock, ' "insta",\n "libloading",', ' "insta",\n "libc",\n "libloading",')
+    replace(lock, ' "ulid",\n "ureq",', ' "ulid",\n "unicode-segmentation",\n "unicode-width",\n "ureq",')
+    with lock.open("a") as f:
+        f.write(VIEW_LOCK)
 
     replace(source/"Cargo.toml", "[package]\n", "[package]\nautolib = false\n")
     with (source/"Cargo.toml").open("a") as f:
@@ -152,6 +198,9 @@ if __name__ == "__main__":
     target = Path(os.environ.get("CARGO_TARGET_DIR", WORK/"target")).resolve()
     with tempfile.TemporaryDirectory(dir=WORK) as temp:
         stage = Path(temp)
+        if sys.argv[1:] == ["--test"]:
+            test_view(stage)
+            sys.exit(0)
         prepare(stage)
         build = subprocess.run(["cargo", "build", "--locked", "--release", "--lib",
                                 "--message-format=json-render-diagnostics", "--target-dir", target],

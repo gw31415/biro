@@ -1,6 +1,6 @@
 namespace biro
 
-priv const USAGE: str = "Usage: biro [-l LANG | --language LANG] [--color=auto|always|never] [--] [FILE|-]\n       biro -h | --help\n"
+priv const USAGE: str = "Usage: biro [-l LANG | --language LANG] [--color=auto|always|never] [-y [-W WIDTH]] [--] [FILE|-]\n  -y, --side-by-side    Compare unified diff columns\n  -W, --width WIDTH     Total columns (1..4096, requires -y)\n       biro -h | --help\n"
 
 @derive(Copy)
 priv enum ColorMode { Auto, Always, Never }
@@ -8,6 +8,8 @@ priv enum ColorMode { Auto, Always, Never }
 priv struct Options {
     language: str,
     color: ColorMode,
+    explicit: bool,
+    width: u64,
     file: Option<std.path.OsPath>,
 }
 
@@ -20,11 +22,26 @@ priv fn valid_language(id: str) -> bool {
     true
 }
 
+// Width 0 is ordinary output. Automatic width is resolved on stdout.
+priv const AUTO_WIDTH: u64 = 65535
+
+priv fn parse_width(raw: [u8]) -> Option<u64> {
+    let width: u64 = 0
+    for b in raw {
+        if b < 48 || b > 57 { return .None }
+        width = width * 10 + (b - 48).to_u64()
+        if width > 4096 { return .None }
+    }
+    if width == 0 { .None } else { .Some(width) }
+}
+
 priv fn parse_options(args: Vec<std.bytes.Bytes>) -> Option<Options> {
     let color: Option<ColorMode> = .None
     let language: Option<str> = .None
     let file: Option<std.path.OsPath> = .None
     let positional = false
+    let side = false
+    let width: u64 = 0
     let i: u64 = 0
     while i < args.len() {
         let arg = args[i].to_str() ?? ""
@@ -36,6 +53,19 @@ priv fn parse_options(args: Vec<std.bytes.Bytes>) -> Option<Options> {
             let id = args[i].to_str() ?? ""
             if !valid_language(id) || id.starts_with("-") { return .None }
             language = .Some(move id)
+        } else if !positional && (arg == "-y" || arg == "--side-by-side") {
+            if side { return .None }
+            side = true
+        } else if !positional && (arg == "--width" || arg.starts_with("-W") || arg.starts_with("--width=")) {
+            if width != 0 { return .None }
+            if arg == "-W" || arg == "--width" {
+                i += 1
+                if i == args.len() { return .None }
+                width = parse_width(args[i]) ?? return .None
+            } else {
+                let start: u64 = if arg.starts_with("-W") { 2 } else { 8 }
+                width = parse_width(args[i].view_range(start, args[i].len())) ?? return .None
+            }
         } else if !positional && arg.starts_with("--color=") {
             if color.is_some() { return .None }
             color = match arg {
@@ -54,7 +84,14 @@ priv fn parse_options(args: Vec<std.bytes.Bytes>) -> Option<Options> {
     if file is .Some(path) {
         if path == std.path.OsPath.from_str("-") { file = .None }
     }
-    .Some(Options { language: language.unwrap_or("plaintext"), color: color.unwrap_or(.Auto), file })
+    if side {
+        if language is .Some(id) {
+            if id != "diff" { return .None }
+        }
+        if width == 0 { width = AUTO_WIDTH }
+    } else if width != 0 { return .None }
+    let explicit = language.is_some()
+    .Some(Options { explicit, width, language: language.unwrap_or("plaintext"), color: color.unwrap_or(.Auto), file })
 }
 
 priv fn use_color(mode: ColorMode) -> bool needs { std.sys.Stdio, std.sys.Env } {
@@ -66,7 +103,7 @@ priv fn use_color(mode: ColorMode) -> bool needs { std.sys.Stdio, std.sys.Env } 
     }
 }
 
-pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Env, std.sys.Process } {
+pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Env } {
     let args = std.os.args_bytes()
     if args.len() == 1 {
         let arg = args[0].to_str() ?? ""

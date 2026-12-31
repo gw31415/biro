@@ -4,6 +4,7 @@ from pathlib import Path
 import pty
 import random
 import re
+import select
 import signal
 import shutil
 import subprocess
@@ -24,6 +25,10 @@ SAMPLE = b"let x = 1;\n"
 KEYWORD = b"\x1b[35mlet" + RESET
 HIGHLIGHTED = KEYWORD + b" x = \x1b[36m1\x1b[0m;\n"
 LIMIT = 1 << 20
+FILES = b"--- a.rs\n+++ b.rs\n"
+HEADER = FILES + b"@@ -1 +1 @@\n"
+PAIR = HEADER + b"-foo = 1;\n+foo = 2;\n"
+NOTE = b"\\ No newline at end of file\n"
 
 
 def escaped(raw):
@@ -35,7 +40,8 @@ def escaped(raw):
             out.append(n)
         elif n < 32 or n == 127 or 0xDC80 <= n <= 0xDCFF:
             out.extend(f"\\x{n & 255:02X}".encode())
-        elif 128 <= n <= 159:
+        elif (128 <= n <= 159 or n in (0x61C, 0x200E, 0x200F) or
+              0x202A <= n <= 0x202E or 0x2066 <= n <= 0x2069):
             out.extend(f"\\u{{{n:02X}}}".encode())
         else:
             out.extend(ch.encode())
@@ -50,6 +56,7 @@ class Fixture(unittest.TestCase):
         self.cache = self.root / "cache"
         self.cache.mkdir(mode=0o700)
         self.env = dict(os.environ, TERM="xterm", NO_COLOR="", TMPDIR=str(self.root),
+                        XDG_CONFIG_HOME=str(self.root / "config"),
                         XDG_CACHE_HOME=str(self.cache), PATH=str(self.root))
 
     def cli(self, *args, data=SAMPLE, code=0, err=False, env=None, binary=None):
@@ -59,7 +66,9 @@ class Fixture(unittest.TestCase):
         self.assertEqual(proc.returncode, code, (args, proc.stderr[:500]))
         self.assertEqual(bool(proc.stderr), err, (args, proc.stderr[:500]))
         if err and code == 0:
-            self.assertEqual(proc.stderr, b"biro: highlighting unavailable\n")
+            warning = (b"biro: side-by-side display unavailable\n" if "--color=never" in args
+                       else b"biro: highlighting unavailable\n")
+            self.assertEqual(proc.stderr, warning)
         return proc.stdout
 
     def private_install(self):
@@ -69,7 +78,6 @@ class Fixture(unittest.TestCase):
         shutil.copy2(BIN, executable)
         share = prefix / "share/biro"
         share.mkdir(parents=True)
-        shutil.copy2(BIN.parents[1] / "share/biro/kakehashi.toml", share)
         return executable, share
 
 
@@ -108,7 +116,7 @@ class CLI(Fixture):
                 profile.unlink()
             else:
                 profile.write_bytes(content)
-            self.assertEqual(self.cli(*args, binary=executable, err=True), SAMPLE)
+            self.assertEqual(self.cli(*args, binary=executable), SAMPLE)
         self.assertEqual(self.cli("--color=never", binary=executable), SAMPLE)
 
     def test_invalid_parser(self):
@@ -149,6 +157,191 @@ class CLI(Fixture):
             self.assertEqual((p.returncode, p.stderr), (0, b""))
         finally:
             os.close(write_fd)
+
+    def test_width(self):
+        for arg in ("", "0", "-1", "４０", "٢٠", "20 ", "+20", "4097", "9" * 100):
+            self.assertEqual(self.cli("-y", "-W", arg, code=2, err=True), b"")
+        for args in [("-W20",), ("-y", "-l", "plaintext"), ("-l", "rust", "-y"),
+                     ("-y", "--width"), ("-y", "-y"), ("-y", "-W20", "--width=20")]:
+            self.assertEqual(self.cli(*args, code=2, err=True), b"")
+        for args in [("-y",), ("-y", "-W1"), ("-y", "--width=19")]:
+            self.assertEqual(self.cli(*args, data=PAIR, env=dict(self.env, COLUMNS="80")), PAIR)
+        expected = HEADER + b"-foo = 1 | +foo = 2\n ;       |  ;\n"
+        for args in [("-W", "20", "-y"), ("--side-by-side", "--width=0020"),
+                     ("-l", "diff", "-y", "--width", "20")]:
+            self.assertEqual(self.cli(*args, data=PAIR), expected)
+        wide = self.cli("-y", "-W4096", data=PAIR)
+        self.assertEqual(wide, HEADER + b"-foo = 1;".ljust(2047) + b"| +foo = 2;\n")
+
+    def test_terminal_width(self):
+        import fcntl
+        import struct
+        import termios
+        master, slave = pty.openpty()
+        try:
+            tty.setraw(slave)
+            for columns, args, effective in [(0, [], 0), (19, [], 0), (20, [], 20),
+                                             (88, ["-W20"], 20), (19, ["-W40"], 40),
+                                             (5000, [], 4096)]:
+                fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack("HHHH", 24, columns, 0, 0))
+                expected = self.cli("-y", f"-W{effective}", data=PAIR) if effective else PAIR
+                proc = subprocess.run([BIN, "--color=never", "-y", *args], input=PAIR,
+                                      stdout=slave, stderr=subprocess.PIPE, cwd=self.root,
+                                      env=self.env, timeout=6)
+                self.assertEqual((proc.returncode, proc.stderr), (0, b""))
+                actual = bytearray()
+                while len(actual) < len(expected):
+                    self.assertTrue(select.select([master], [], [], 1)[0])
+                    actual.extend(os.read(master, 4096))
+                self.assertEqual(actual, expected)
+                self.assertFalse(select.select([master], [], [], 0)[0])
+        finally:
+            os.close(master)
+            os.close(slave)
+
+    def test_without_assets(self):
+        patch = probe.PATCH.encode()
+        flags = ("-y", "-W60")
+        out = self.cli(COLOR, *flags, data=patch)
+        self.assertIn(b"\x1b[31m-" + RESET, out)
+        self.assertIn(b"\x1b[32m+" + RESET, out)
+        self.assertNotIn(KEYWORD, out)
+        plain = SGR.sub(b"", out)
+        self.assertIn(b"| +    let x = 2;", plain)
+        # A broken library would make a parser startup observable as a warning.
+        (self.data / "parser").mkdir()
+        for suffix in ("so", "dylib"):
+            (self.data / f"parser/rust.{suffix}").write_bytes(b"invalid")
+        for env in (self.env, dict(self.env, KAKEHASHI_DATA_DIR=".")):
+            self.assertEqual(self.cli("--color=never", *flags, data=patch, env=env), plain)
+        self.assertFalse(any(self.cache.iterdir()))
+
+    def test_layout(self):
+        def check(data, expected, width=33):
+            for mode in ("--color=never", COLOR):
+                out = self.cli(mode, "-y", f"-W{width}", data=data)
+                self.assertEqual(SGR.sub(b"", out) if mode == COLOR else out, expected)
+
+        check(b"before\n" + HEADER + b"-foo = 1;\n" + NOTE + b"+foo = 2;\n" + NOTE + b"after\n",
+              b"before\n" + HEADER + b"-foo = 1;       |\n" + NOTE + b"                | +foo = 2;\n"
+              + NOTE + b"after\n")
+        check((HEADER + b"-a\tb\n+zzzzzzzz\n").replace(b"\n", b"\r\n"),
+              HEADER + b"-a       b      |\n                | +zzzzzzzz\n")
+        prefix = FILES + b"@@ -1,3 +1,3 @@\n"
+        check(prefix + b"\n \n-a\n+b\n",
+              prefix + b"                |  \n" * 2 + b"-a              |\n                | +b\n")
+        check(HEADER + "-1234567🍣e\u0301\n+xyz\n".encode(),
+              HEADER + "-1234567  |\n 🍣e\u0301      |\n          | +xyz\n".encode(), 21)
+        check(b"12345678901234567890\tX\n" + PAIR,
+              b"12345678901234567890\n    X\n" + HEADER + b"-foo = 1 | +foo = 2\n ;       |  ;\n", 20)
+
+    def test_ranges(self):
+        valid = [
+            b"@@ -0,0 +1 @@\n+a\n@@ -2,0 +4 @@\n+b\n",
+            b"@@ -1 +0,0 @@\n-a\n@@ -4 +2,0 @@\n-b\n",
+            b"@@ -1 +1 @@\n--- body\n+++ body\n",
+            b"@@ -1 +1 @@\n-a\n" + NOTE + b"+b\n@@ -1,0 +2 @@\n+c\n",
+            b"@@ -1,2 +1,2 @@\n-a\n+b\n c\n" + NOTE,
+        ]
+        for body in valid:
+            with self.subTest(body=body):
+                patch = FILES + body
+                out = self.cli("-y", "-W50", data=patch)
+                self.assertIn(b"|", out)
+                self.assertEqual(out.count(NOTE), body.count(NOTE))
+                self.assertEqual(SGR.sub(b"", self.cli(COLOR, "-l", "diff", data=patch)), patch)
+
+    def test_reject_whole_patch(self):
+        change = b"@@ -1 +1 @@\n-a\n+b\n"
+        for bad in [
+            b"--- orphan\n", b"+++ orphan\n", NOTE, change,
+            FILES + b"@@@ -1 -1 +1 @@@\n--a\n++b\n",
+            FILES + b"@@ -0 +1 @@\n-a\n+b\n", FILES + b"@@ -1 +2 @@\n-a\n+b\n",
+            FILES + b"@@ -1,99999999999999999999 +1 @@\n-a\n+b\n",
+            FILES + b"@@ -18446744073709551615,2 +18446744073709551615 @@\n-a\n-b\n+c\n",
+            FILES + change[:-1], FILES + change + b"+extra\n", FILES + change + change,
+            FILES + b"@@ -3 +3 @@\n-a\n+b\n" + change,
+            FILES + change + b"@@ -3 +4 @@\n-a\n+b\n",
+            HEADER + FILES + b"@@ -2 +2 @@\n-a\n+b\n",
+            HEADER + NOTE + b"-a\n+b\n", FILES + change + NOTE * 2,
+            HEADER + b"-a\r\n" + NOTE + b"+b\n",
+            FILES + change + NOTE + b"@@ -2 +2 @@\n-x\n+y\n",
+            FILES + change + NOTE + b"@@ -3 +2,0 @@\n-x\n",
+            FILES + b"@@ -1,2 +1 @@\n-a\n" + NOTE + b"-b\n+c\n",
+        ]:
+            with self.subTest(bad=bad):
+                patch = PAIR + b"next file\n" + bad
+                for args in [(COLOR, "-l", "diff"), (COLOR, "-y", "-W50"),
+                             ("--color=never", "-y", "-W50")]:
+                    self.assertEqual(self.cli(*args, data=patch), patch)
+
+    def test_stream_before_eof(self):
+        def probe_output(args, chunks, expect_buffering):
+            with subprocess.Popen([BIN, *args], cwd=self.root, env=self.env, stdin=subprocess.PIPE,
+                                  stdout=subprocess.PIPE, stderr=subprocess.PIPE) as proc:
+                try:
+                    for chunk in chunks[:-1]:
+                        proc.stdin.write(chunk)
+                        proc.stdin.flush()
+                        if expect_buffering:
+                            self.assertFalse(select.select([proc.stdout], [], [], 0.03)[0])
+                    proc.stdin.write(chunks[-1])
+                    proc.stdin.flush()
+                    expected = escaped(b"".join(chunks))
+                    seen = b""
+                    while len(seen) < len(expected):
+                        self.assertTrue(select.select([proc.stdout], [], [], 2)[0], args)
+                        part = os.read(proc.stdout.fileno(), 4096)
+                        self.assertTrue(part)
+                        seen += part
+                    self.assertEqual(seen, expected)
+                    self.assertEqual(proc.communicate(b"done\n", timeout=3), (b"done\n", b""))
+                    self.assertEqual(proc.returncode, 0)
+                finally:
+                    if proc.poll() is None:
+                        proc.kill()
+
+        for args in [(COLOR,), ("--color=never", "-y", "-W60")]:
+            probe_output(args, [b"\x1b[31m123\n"], True)
+            probe_output(args, [b"a\xf0\x9f", b"\x9a\x80\r", b"\n\xe2\x80", b"\xae!"], True)
+            probe_output(args, [b"x\r", b"Z"], True)
+            probe_output(args, [b"x\xe2", b"Z"], True)
+        for width in [(), ("-W19",)]:
+            probe_output(("--color=never", "-y", *width), [PAIR], False)
+
+    def test_unsafe_and_over_limit(self):
+        controls = "".join(map(chr, [0x61C, 0x200E, 0x200F, *range(0x202A, 0x202F),
+                                     *range(0x2066, 0x206A)])).encode()
+        for suffix in (controls, b"\x1b[31m", b"\r", b"\xc2\x9b", b"\xff", b"\0"):
+            data = PAIR[:-1] + suffix + b"z\n"
+            for mode in (COLOR, "--color=never"):
+                self.assertEqual(self.cli(mode, "-y", "-W50", data=data), escaped(data))
+        path = self.root / "large.diff"
+        for at in (65534, 65535, LIMIT - 1, LIMIT):
+            for tail in ("\u202e🍣".encode(), b"\r\n", b"\rX"):
+                raw = PAIR[:-1].ljust(at) + tail + b"\n"
+                path.write_bytes(raw)
+                expected = escaped(raw)
+                self.assertTrue(self.cli("--color=never", path) == expected)
+                if at >= LIMIT - 1:
+                    self.assertTrue(self.cli(COLOR, "-y", "-W40", path) == expected)
+                    self.assertTrue(self.cli("--color=never", "-y", "-W40", data=raw) == expected)
+        self.assertFalse(any(self.cache.iterdir()))
+
+    def test_budgets(self):
+        # The extra row disables pairing, while still rendering both columns.
+        for n in (64, 65):
+            patch = FILES + f"@@ -1,{n} +1,{n} @@\n".encode() + b"-x = 1\n" * n + b"+x = 2\n" * n
+            out = self.cli(COLOR, "-y", "-W50", data=patch)
+            self.assertEqual(out.count(b"|"), n if n == 64 else n * 2)
+            self.assertEqual(out.count(b"\x1b[4m"), n * 2 if n == 64 else 0)
+        patch = FILES + b"".join(f"@@ -{i} +{i} @@\n-x = 1\n+x = 2\n".encode()
+                                 for i in range(1, 1025))
+        self.assertEqual(self.cli("-y", "-W50", data=patch).count(b"|"), 1024)
+        over = patch + b"@@ -1025 +1025 @@\n-x = 1\n+x = 2\n"
+        self.assertTrue(self.cli("-y", "-W50", data=over) == over)
+        padded = FILES + b"@@ -0,0 +1,8192 @@\n" + b"+a\n" * 8192
+        self.assertTrue(self.cli("-y", "-W4096", "--color=never", data=padded, err=True) == padded)
 
 
 class Real(Fixture):
@@ -199,7 +392,6 @@ class Real(Fixture):
                                       env=dict(self.env, NO_COLOR=nc, TERM=term),
                                       cwd=self.root, timeout=6)
                 self.assertEqual((proc.returncode, proc.stderr), (0, b""))
-                import select
                 self.assertTrue(select.select([master], [], [], 1)[0])
                 self.assertEqual(os.read(master, 4096), expected)
         finally:
@@ -244,6 +436,7 @@ class Real(Fixture):
 
     def test_no_external_commands(self):
         executable, share = self.private_install()
+        (share / "kakehashi.toml").write_text("[broken")
         (share / "libexec").mkdir()
         marker = self.root / "invoked"
         for directory in (self.root, share / "libexec"):
@@ -272,7 +465,7 @@ class Real(Fixture):
         # Wait for a published query record to signal during analysis, after
         # the file has been read. A large parse leaves time for the signal.
         source = self.root / "many.rs"
-        source.write_bytes(b"let x = 1;\n" * 80000)
+        source.write_bytes(b"let x = 1; let y = 2;\n" * 40000)
         home = self.cache / sig.name
         home.mkdir(mode=0o700)
         with subprocess.Popen([BIN, COLOR, source], stdout=subprocess.PIPE,
@@ -301,7 +494,7 @@ class Real(Fixture):
                 if proc.poll() is None:
                     proc.kill()
 
-    def test_injections(self):
+    def test_mixed_languages(self):
         colors = {"keyword": "35", "type.defaultLibrary": "1;34",
                   "function.defaultLibrary": "34", "function": "34"}
         patch = "".join(f"--- {name}\n+++ {name}\n@@ -1 +1 @@\n-{line}\n+{line}\n"
@@ -315,7 +508,7 @@ class Real(Fixture):
                 for n in (3, 4):
                     self.assertIn(token, lines[i * 5 + n])
 
-    def test_injection_thresholds(self):
+    def test_fragment_thresholds(self):
         for count, size in [(63, 2047), (64, 2047), (63, 2048), (64, 2048)]:
             with self.subTest(regions=count, size=size):
                 header = f"--- x.rs\n+++ y.rs\n@@ -0,0 +1,{count} @@\n".encode()
@@ -340,6 +533,136 @@ class Real(Fixture):
         for n in (19, 20):
             self.assertIn(KEYWORD, lines[n])
 
+    def test_projected_context(self):
+        for files, delimiter, body, end, style, keyword in [
+            (FILES, b"/*", b"let w = 1;", b"*/", b"\x1b[2m", KEYWORD),
+            (FILES.replace(b".rs", b".py"), b'"""', b"def f(): pass", b'"""',
+             b"\x1b[33m", b"\x1b[35mdef" + RESET),
+        ]:
+            for sign, header in [(b"-", b"@@ -1,3 +1 @@"), (b"+", b"@@ -1 +1,3 @@")]:
+                patch = files + b"\n".join([header, sign + delimiter, b" " + body, sign + end, b""])
+                out = self.cli(COLOR, "-l", "diff", data=patch)
+                self.assertEqual(SGR.sub(b"", out), patch)
+                block = style + body + RESET
+                old, new = (block, keyword) if sign == b"-" else (keyword, block)
+                self.assertIn(new, out.splitlines()[4])
+                columns = self.cli(COLOR, "-y", "-W60", data=patch)
+                self.assertEqual(SGR.sub(b"", columns), self.cli("-y", "-W60", data=patch))
+                left, right = columns.splitlines()[4].split(b"|")
+                self.assertIn(old, left)
+                self.assertIn(new, right)
+        comment = self.cli(COLOR, data=probe.COMMENT.encode())
+        self.assertIn(b"\x1b[2mlet ", comment.splitlines()[4])
+        self.assertIn(KEYWORD, comment.splitlines()[6])
+        # No comment state can leak across the omitted lines or the next file.
+        gap = self.cli(COLOR, data=(probe.GAP + probe.PATCH).encode())
+        self.assertEqual(gap.count(KEYWORD), 5)
+
+    def test_names_and_language_precedence(self):
+        patch = (b'diff -u old new\n--- "a/old file.rs"\t2026-12-30\n'
+                 b'+++ "b/new file.py"\t2026-12-31\n@@ -1 +1 @@\n-let x = 1;\n+def f(): pass\n')
+        out = self.cli(COLOR, "-l", "diff", data=patch)
+        self.assertIn(KEYWORD, out)
+        self.assertIn(b"\x1b[35mdef" + RESET, out)
+        self.assertEqual(SGR.sub(b"", out), patch)
+        invalid = patch.replace(b'a/old file.rs"', b'a/old file.rs')
+        out = self.cli(COLOR, "-y", "-W80", data=invalid)
+        self.assertNotIn(KEYWORD, out)
+        self.assertIn(b"\x1b[31m-" + RESET, out)
+        self.assertIn(b"\x1b[35mdef" + RESET, out)
+        patch = probe.PATCH.encode()
+        path = self.root / "source.rs"
+        path.write_bytes(patch)
+        rust = self.cli(COLOR, "-l", "rust", data=patch)
+        self.assertNotIn(b"\x1b[31m-", rust)
+        self.assertEqual(self.cli(COLOR, path), rust)
+        self.assertEqual(self.cli(COLOR, "-l", "plaintext", path), patch)
+        self.assertEqual(self.cli(COLOR, "-y", "-W80", path),
+                         self.cli(COLOR, "-y", "-W80", "-l", "diff", data=patch))
+        self.assertIn(b"\x1b[31m-", self.cli(COLOR, "-l", "diff", path))
+
+    def test_expanded_tab_decoration(self):
+        patch = HEADER + b"-\tlet x = 1;\n+        let x = 1;\n"
+        for width in ("-W60", "-W20"):
+            plain = self.cli("--color=never", "-y", width, data=patch)
+            colored = self.cli(COLOR, "-y", width, data=patch)
+            self.assertEqual(SGR.sub(b"", colored), plain)
+            self.assertNotIn(b"\t", plain)
+            rows = colored[len(HEADER):].splitlines()
+            self.assertEqual(len(rows), 1 if width == "-W60" else 3)
+            for side in (0, 1):
+                cells = [row.split(b"|")[side] for row in rows]
+                marked = [run for cell in cells for run in re.findall(rb"\x1b\[4m( +)\x1b\[0m", cell)]
+                self.assertEqual(b"".join(marked), b" " * 8)
+                if width == "-W20":
+                    self.assertEqual(len(marked), 2)
+
+    def test_ordinary_grapheme(self):
+        keycap = "1️⃣".encode()
+        data = b"let x = " + keycap + b";\n"
+        out = self.cli(COLOR, "-l", "rust", data=data)
+        self.assertEqual(SGR.sub(b"", out), data)
+        self.assertIn(KEYWORD, out)
+        self.assertIn(keycap, out)
+
+    def test_grapheme_edits(self):
+        patch = HEADER + ('-let s = "🍣"; let e\u0301x = 1;\n'
+                          '+let s = "🍣"; let e\u0300x = 2;\n').encode()
+        out = self.cli(COLOR, data=patch)
+        self.assertEqual(SGR.sub(b"", out), patch)
+        self.assertEqual(out.count(KEYWORD), 4)
+        for accent in ("\u0301", "\u0300"):
+            self.assertIn(b"\x1b[4me" + accent.encode() + RESET + b"x", out)
+        for digit in (b"1", b"2"):
+            self.assertIn(b"\x1b[4;36m" + digit + RESET, out)
+        patch = HEADER + '-let a = "👩‍🔧";\n+let a = "👩‍🎨";\n'.encode()
+        out = self.cli(COLOR, "-y", "-W23", data=patch)
+        for emoji in ("👩‍🔧", "👩‍🎨"):
+            self.assertIn(b"\x1b[4;33m" + emoji.encode() + RESET, out)
+        self.assertEqual(SGR.sub(b"", out), self.cli("-y", "-W23", data=patch))
+
+    def test_theme(self):
+        config = Path(self.env["XDG_CONFIG_HOME"]) / "tree-sitter/config.json"
+        config.parent.mkdir(parents=True)
+        config.write_text('{"theme":{"diff":99,"diff.plus":{"color":"#FF0099",'
+                          '"bold":true,"italic":true},"keyword":{"color":"cyan","underline":true}}}')
+        config.chmod(0o600)
+        patch = probe.PATCH.encode()
+        out = self.cli(COLOR, data=patch)
+        self.assertEqual(SGR.sub(b"", out), patch)
+        self.assertTrue(out.startswith(FILES))
+        for token in (b"\x1b[38;5;99m-", b"\x1b[1;3;38;2;255;0;153m+",
+                      b"\x1b[4;36mlet", b"\x1b[4;36m1", b"\x1b[4;36m2"):
+            self.assertIn(token + RESET, out)
+        args = (COLOR, "-l", "rust")
+        self.assertIn(b"\x1b[4;36mlet" + RESET, self.cli(*args))
+        config.chmod(0o666)
+        self.assertEqual(self.cli(*args), HIGHLIGHTED)
+        config.chmod(0o600)
+        for bad in ('{"theme":{"keyword":"\\u001b[31m"}}', '{"theme":{"keyword":256}}',
+                    '{"theme":{"keyword":"red"}}' + " " * (256 * 1024), "{"):
+            config.write_text(bad)
+            self.assertEqual(self.cli(*args), HIGHLIGHTED)
+
+    def test_diff_without_diff_parser(self):
+        data = self.root / "rust only"
+        data.mkdir()
+        for folder in ("parser", "queries"):
+            (data / folder).mkdir()
+            for path in (self.installed_data() / folder).glob("rust*"):
+                (data / folder / path.name).symlink_to(path, target_is_directory=path.is_dir())
+        env = dict(self.env, KAKEHASHI_DATA_DIR=str(data))
+        out = self.cli(COLOR, data=probe.MIXED.encode(), env=env)
+        self.assertEqual(out.count(KEYWORD), 2)
+        self.assertEqual(out.count(b"\x1b[32m+" + RESET), 2)
+        self.assertNotIn(b"\x1b[35mdef", out)
+        self.assertEqual(SGR.sub(b"", out), probe.MIXED.encode())
+        # A later parser failure must discard the earlier complete result.
+        for suffix in ("so", "dylib"):
+            (data / "parser" / f"python.{suffix}").write_bytes(b"invalid")
+        patch = probe.MIXED.encode()
+        self.assertEqual(self.cli(COLOR, "-y", "-W80", data=patch, env=env, err=True), patch)
+
     def test_real(self):
         for text, args, needles in [
             ('fn f() { let s = "🍣"; let n = 1; }\r\nlet n = 2;\r\n', ["-l", "rust"],
@@ -350,7 +673,7 @@ class Real(Fixture):
             (probe.RENAME, ["-l", "diff"], [b"\x1b[35mlet", b"\x1b[35mdef"]),
             ('fn f() { let s = "🍣"; let n = 1; }', ["-l", "rust"], [b"\x1b[36m1"]),
             ("#!/usr/bin/env python3\ndef hi(): pass\n", [], [b"\x1b[35mdef"]),
-            (probe.PATCH.replace(".rs", ".zzz"), ["-l", "diff"], [b"\x1b[32m+    let"]),
+            (probe.PATCH.replace(".rs", ".zzz"), ["-l", "diff"], [b"\x1b[32m+" + RESET + b"    let"]),
         ]:
             out = self.cli(COLOR, *args, data=text.encode())
             self.assertEqual(SGR.sub(b"", out), text.encode())

@@ -12,9 +12,9 @@ from time import perf_counter_ns as clock
 
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / "verification"))
-from probe import PATCH, TYPES, MODS
+from probe import RUNTIME, PATCH, TYPES, MODS
 
-CONFIG = ROOT / "runtime/kakehashi.toml"
+CONFIG = RUNTIME / "kakehashi.toml"
 CASES = {"rust": ("rust", "fn main() { let n = 1; }\n"),
          "diff": ("plaintext", PATCH),
          "explicit": ("diff", PATCH),

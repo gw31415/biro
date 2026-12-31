@@ -63,7 +63,7 @@ def invalid_records(name, data):
 
 
 def run(root, cached):
-    env = os.environ.copy()
+    env = dict(os.environ, XDG_CONFIG_HOME=str(root / "config"))
 
     def isolate(label):
         home = root / label
@@ -117,7 +117,7 @@ def run(root, cached):
     mixed = render(cached, MIXED, language="diff")
     for token in (b"\x1b[35mlet", b"\x1b[35mdef"):
         assert mixed.count(token) == 2
-    assert b"\x1b[34mg\x1b[0m" in mixed
+    assert b"\x1b[4;34mg\x1b[0m" in mixed
     expanded = snapshot(cache)
     assert initial.keys() < expanded.keys(), "missing new language entries"
     assert render(cached, MIXED, language="diff") == mixed
@@ -127,10 +127,12 @@ def run(root, cached):
     private = root / "bin/biro"
     private.parent.mkdir()
     shutil.copy2(cached, private)
-    share = root / "share/biro"
-    share.mkdir(parents=True)
-    shutil.copy2(cached.parents[1] / "share/biro/kakehashi.toml", share)
-    query = share / "queries/rust/highlights.scm"
+    data_dir = Path(env["KAKEHASHI_DATA_DIR"])
+    isolated = root / "isolated"
+    isolated.mkdir()
+    (isolated / "parser").symlink_to(data_dir / "parser", target_is_directory=True)
+    env["KAKEHASHI_DATA_DIR"] = str(isolated)
+    query = isolated / "queries/rust/highlights.scm"
     query.parent.mkdir(parents=True)
     query.write_text('"let" @keyword\n')
     assert render(private) == RUST.replace("let", "\x1b[35mlet\x1b[0m").encode()
@@ -141,10 +143,11 @@ def run(root, cached):
     assert render(private) == RUST.replace("let", "\x1b[2mlet\x1b[0m").encode()
     assert snapshot(cache).keys() - before.keys(), "query change did not produce a new key"
 
+    env["KAKEHASHI_DATA_DIR"] = str(data_dir)
+
     if sys.platform == "linux":
         # Modify the image without changing the grammar. The old and new
         # files have identical paths, sizes, timestamps and language ABI.
-        data_dir = Path(env["KAKEHASHI_DATA_DIR"])
         grammar = data_dir / "parser/rust.so"
         if grammar.is_file():
             copy = root / "data"
@@ -197,7 +200,7 @@ def run(root, cached):
             env["XDG_CACHE_HOME"] = ""
         assert render(cached) == original
         assert contents(snapshot(home / suffix / "biro/queries-v1")) == contents(initial)
-    print("query cache: reuse, repair, injections, invalidation, concurrency, permissions, defaults passed")
+    print("query cache: reuse, repair, mixed diff, invalidation, concurrency, permissions, defaults passed")
 
 
 if __name__ == "__main__":
