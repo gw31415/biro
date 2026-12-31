@@ -169,6 +169,12 @@ def prepare(stage):
     end = body.index("    /// Possible document grammars", start)
     detect = body[start:end]
     replace(coordinator, detect, detect.replace("self.resolve_base(", "self.document_base(") + """
+    pub(crate) fn raw_extension(&self, path: &str, id: &str) -> bool {
+        Path::new(path).extension().and_then(|e| e.to_str()) == Some(id)
+            && !self.configured.contains_key(id)
+            && super::heuristic::detect_from_token(id).is_none()
+    }
+
     fn document_base(&self, id: &str) -> Option<String> {
         if self.configured.get(id).is_some_and(|c| c.queries.is_some() || c.parser.is_some()) {
             return Some(id.to_owned());

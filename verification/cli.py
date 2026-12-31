@@ -419,7 +419,7 @@ class Real(Fixture):
             ("lib.d.ts", "type T = string;\n", "typescript"),
             ("Makefile", "target: dep\n", "make"),
             ("src.test.rs", script, "rust"),
-            ("src.unknown", script, None),
+            ("src.unknown", script, "python"),
         ]:
             with self.subTest(filename=filename, first=text.splitlines()[0]):
                 args = []

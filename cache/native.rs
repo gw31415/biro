@@ -68,6 +68,39 @@ fn virtual_uri(name: &str) -> Result<url::Url> {
     Ok(uri)
 }
 
+struct Candidate {
+    id: String,
+    inferred: bool,
+    load: Option<language::events::LanguageLoadResult>,
+}
+
+impl Candidate {
+    fn new(id: String) -> Self {
+        Self {
+            id,
+            inferred: false,
+            load: None,
+        }
+    }
+}
+
+// Shortlist at most one grammar. Only the parser can confirm the suggestion.
+fn content_hint(text: &str) -> Option<&'static str> {
+    let prefix = &text[..text.floor_char_boundary(8192)];
+    if let Some(body) = prefix.trim_start().strip_prefix('{') {
+        return (body.trim_start().starts_with('"') && body.contains(':')).then_some("json");
+    }
+    let mut table = false;
+    for line in prefix.lines().map(str::trim) {
+        if line.starts_with('[') && line.contains(']') {
+            table = true;
+        } else if table && !line.starts_with('#') && line.contains('=') {
+            return Some("toml");
+        }
+    }
+    None
+}
+
 struct Engine {
     pool: DocumentParserPool,
     languages: Arc<LanguageCoordinator>,
@@ -87,19 +120,62 @@ impl Engine {
         }
     }
 
-    fn candidate(&mut self, key: usize, name: &str, text: &str) -> Result<Option<String>> {
+    fn candidate(
+        &mut self,
+        key: usize,
+        name: &str,
+        text: &str,
+        cancel: &cancel::CancelToken,
+    ) -> Result<Option<Candidate>> {
         if !self.sides.contains_key(&key) {
             self.sides.try_reserve(1).map_err(|_| ())?;
             self.sides.insert(key, virtual_uri(name)?);
         }
-        Ok(self
-            .languages
-            .candidate_language_for_document(self.sides[&key].path(), text))
+        let path = self.sides[&key].path();
+        if let Some(id) = self.languages.candidate_language_for_document(path, text) {
+            // Unknown extensions double as custom parser IDs. Keep the first
+            // load's diagnostics: cached lookups only return the verdict.
+            if cancel.is_cancelled() {
+                return Err(());
+            }
+            let load = self.languages.ensure_language_loaded(&id);
+            if load.success || !self.languages.raw_extension(path, &id) {
+                return Ok(Some(Candidate {
+                    id,
+                    inferred: false,
+                    load: Some(load),
+                }));
+            }
+            check_events(&load.events)?;
+            if self.failed()
+                || cancel.is_cancelled()
+                || load.events.iter().any(|event| {
+                    matches!(
+                        event,
+                        LanguageEvent::Log {
+                            level: LanguageLogLevel::Error,
+                            ..
+                        }
+                    )
+                })
+            {
+                return Err(());
+            }
+            // Resume first-line detection before dispatching a possible diff.
+            if let Some(first) = self.languages.candidate_language_for_document("", text) {
+                return Ok((first != id).then(|| Candidate::new(first)));
+            }
+        }
+        Ok(content_hint(text).map(|id| Candidate {
+            id: id.to_owned(),
+            inferred: true,
+            load: None,
+        }))
     }
 
     fn analyze(
         &mut self,
-        id: String,
+        Candidate { id, inferred, load }: Candidate,
         source: &str,
         outer_diff: bool,
         palette: &Palette,
@@ -110,7 +186,7 @@ impl Engine {
         }
         // A single coordinator caches both hits and misses. Don't fall through
         // to a different grammar left loaded by a previously visited hunk.
-        let load = self.languages.ensure_language_loaded(&id);
+        let load = load.unwrap_or_else(|| self.languages.ensure_language_loaded(&id));
         check_events(&load.events)?;
         if self.failed() || cancel.is_cancelled() {
             return Err(());
@@ -149,6 +225,12 @@ impl Engine {
             language::injection::parse_with_deadline(&mut parser, source, None, cancel.deadline)
                 .ok_or(())?;
         self.pool.release(id.clone(), parser);
+        if inferred {
+            let root = tree.root_node();
+            if root.has_error() || (id == "json" && root.named_child_count() != 1) {
+                return Ok(Vec::new());
+            }
+        }
         let result = futures::FutureExt::now_or_never(analysis::handle_semantic_tokens_full(
             &compute_pool::ComputePool,
             source.into(),
@@ -261,33 +343,34 @@ fn plan(
     }
     let palette = Palette::load();
     let mut engine = preferences::load().map(Engine::new);
-    let id = if mode == 1 {
-        lang.to_owned()
+    let candidate = if mode == 1 {
+        Candidate::new(lang.to_owned())
     } else {
-        let Some(id) = engine
-            .as_mut()
-            .ok_or(())?
-            .candidate(usize::MAX, name, text)?
+        let Some(candidate) =
+            engine
+                .as_mut()
+                .ok_or(())?
+                .candidate(usize::MAX, name, text, cancel)?
         else {
             return Ok(Vec::new());
         };
-        id
+        candidate
     };
     // Keep the selected language for its own injection queries, even when
     // the grammar underneath it needs patch validation and side projection.
-    let patch = id == "diff"
+    let patch = candidate.id == "diff"
         || engine
             .as_ref()
-            .is_some_and(|e| e.languages.derives_from_diff(&id));
+            .is_some_and(|e| e.languages.derives_from_diff(&candidate.id));
     if !patch {
         let spans = engine
             .as_mut()
             .ok_or(())?
-            .analyze(id, text, false, &palette, cancel)?;
+            .analyze(candidate, text, false, &palette, cancel)?;
         return view::ordinary(text, &spans);
     }
     let host = match &mut engine {
-        Some(engine) => engine.analyze(id, text, true, &palette, cancel)?,
+        Some(engine) => engine.analyze(candidate, text, true, &palette, cancel)?,
         None => Vec::new(),
     };
     view::diff(
@@ -302,7 +385,7 @@ fn plan(
             if fragment.is_empty() || name.is_empty() {
                 return Ok(Vec::new());
             }
-            let Some(id) = engine.candidate(key, name, fragment)? else {
+            let Some(id) = engine.candidate(key, name, fragment, cancel)? else {
                 return Ok(Vec::new());
             };
             engine.analyze(id, fragment, false, &palette, cancel)
