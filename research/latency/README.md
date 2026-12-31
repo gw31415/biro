@@ -1,6 +1,65 @@
-# 短い文書での初回コスト
+# CLI の起動から出力回収までの時間
 
-## 単発版とプロセスをまたぐキャッシュ
+## 現行版と 79a8f3b の比較
+
+[ビルド環境](../../README.md)を用意する。リポジトリ直下から旧版だけを別の作業ツリーに展開する。旧版のソースはそのままに、ビルド後の配布先へ現行の拡張クエリをコピーして条件を揃える。両方の実行ファイルから同じ Diff、Rust、Python のパーサとクエリを使えるようにする。
+
+```sh
+set -e
+export KAKEHASHI_DATA_DIR="${KAKEHASHI_DATA_DIR:-$HOME/.local/share/biro-bench}"
+for lang in diff rust python; do
+    kakehashi language install "$lang"
+done
+work=$(mktemp -d)
+git worktree add --detach "$work/child" 79a8f3b
+make -C "$work/child" native
+install -m644 runtime/queries/diff/injections.scm "$work/child/build/native/share/biro/queries/diff/injections.scm"
+make
+python3 -B research/latency/ffi.py \
+    "$work/child/build/native/bin/biro" build/bin/biro \
+    -n 31 --seed 42 > "$work/pairs.json"
+printf '%s\n' "$work/pairs.json"
+git worktree remove "$work/child"
+```
+
+[ffi.py](ffi.py) は旧版の子プロセス方式を `child`、現行版の直接呼び出しを `ffi` とする。プロファイルと拡張クエリの一致を確認し、各条件で予備の一組を除外する。以降は先に走らせる版の回数がほぼ等しくなるように順番を無作為化する。毎回 CLI を新規起動し、パイプ転送と終了までを含める。端末の描画時間は含まない。
+
+- `hit` は版ごとに予備実行で作ったクエリキャッシュを維持し、記録の内容と更新の有無を確認する。`new` は毎回空の保存先を使う。OS のページキャッシュは維持する。`off` は無色表示。
+- 各試行で終了値、stderr、着色済み出力の一致、SGR 除去後の本文、必要な色を検査する。JSON にはハッシュ、各組の実測値、中央値、p90 が入る。`median_saved_ms` は各組の「旧版 − 現行版」の中央値で、正なら現行版の所要時間が短い。
+- 比較対象には言語判定や解析処理の変更も含まれる。差全体からプロセス起動単独の費用は求められない。再測定時はホスト、ツールチェーン、言語資産を揃える。
+
+## クエリの状態探索だけを変更した比較
+
+Linux で [prefilter.py](prefilter.py) を使い、Tree-sitter 0.27.2 の元の実装と、状態が存在しないときだけ探索を省く実装を比較した。ビルド後に 9 言語を導入したデータ領域の絶対パスを `KAKEHASHI_DATA_DIR` に指定し、リポジトリ直下で実行する。
+
+```sh
+CC=clang python3 -B research/latency/prefilter.py
+```
+
+導入済みの `.scm` 18 件と各言語 13 件の合成クエリを合わせた 135 件で、成功 67 件の符号化した解析結果、失敗 68 件（構造エラー 10 件を含む）のエラー種別と位置が一致した。
+
+Clang 19.1.7、`-O3 -DNDEBUG` で各言語 9 組、実行順を交互に入れ替えた。表は導入済みクエリについて言語ごとに合計した `ts_query_new` の CPU 時間の中央値（ms）。キャッシュ、プロセス起動、合成クエリを計時から除いた。
+
+| 言語 | 元の実装 | フィルタあり |
+|---|---:|---:|
+| Bash | 65.553 | 61.893 |
+| C++ | 244.098 | 180.493 |
+| Diff | 0.211 | 0.223 |
+| Go | 12.556 | 11.389 |
+| JavaScript | 10.003 | 7.600 |
+| Make | 6.105 | 6.341 |
+| Python | 51.571 | 37.494 |
+| Rust | 95.798 | 65.474 |
+| TypeScript | 77.773 | 65.568 |
+
+この環境では C++ と Rust で短縮幅が大きく、Diff と Make ではわずかに時間が増えた。フィルタにはサブグラフごとに 128 バイトの表とその作成処理が必要になる。キャッシュ再利用時はこの解析を省く。
+
+## 過去の記録（外部 LSP 版と子プロセス版）
+
+以下の数値とコマンドは直接リンク導入前の記録。旧ターゲットを使う場合は 79a8f3b 側で実行する。
+
+
+### 単発版とプロセスをまたぐキャッシュ
 
 [cache.py](cache.py) で CLI の起動から出力回収・終了までを計測した。各列の値は ms の中央値。Apple M3 では 25 回、Linux x86-64 では 15 回。順番を毎回入れ替え、初回の組を捨てた。全試行で表示結果はバイト単位で一致した。
 
@@ -22,11 +81,11 @@ python3 -B research/latency/cache.py build/bin/biro build/native/bin/biro
 
 標準版には kakehashi 1.1.0 を用意する。入力の変更、クエリの変更、破損と復旧、並行書き込み、ファイル権限は [verification/cache.py](../../verification/cache.py) で別途検証する。Rust の試験では 2 ファイル計 792 バイトだった。
 
-## 導入前の内訳
+### 導入前の内訳
 
 同じクエリとパーサで、kakehashi 1.1.0 の公式バイナリ、同じタグからビルドした stdio サーバー、そのビルドと同じ Rust ライブラリの直接呼び出しを比べる。製品の実行依存は増やさない。
 
-## 計測結果
+### 計測結果
 
 Linux x86-64 で各 15 回、単位は ms。下の表は各区間の中央値で、列の和と全体の中央値は一致しない。初回は準備を含む最初のトークン取得まで、再利用は 2〜11 件目の文書の open から取得まで。
 
@@ -52,7 +111,7 @@ Rust 初回の 90 パーセンタイルは同一ビルドの stdio が 195.38 ms
 
 別測定の Linux 版 biro 自体は、無色 1.71 ms、Rust 99.85 ms、自動判定の Diff 119.38 ms。公式 stdio の区間計測とは起動元と試行が異なる。
 
-## 判断
+### 判断
 
 **最初に効くのはコンパイル済みのクエリの再利用。** [読み込み処理](https://github.com/atusy/kakehashi/blob/v1.1.0/src/language/query_loader.rs) は Tree-sitter の Query を作り、[ストア](https://github.com/atusy/kakehashi/blob/v1.1.0/src/language/query_store.rs) は同じプロセス内で共有する。直接呼び出しでも新しいプロセスではコンパイルが発生した。Blood から直接リンクするには別途 Rust と C ABI の境界、メモリの所有権、パニック・中断処理、ネイティブパーサの障害分離を設計する必要がある。
 
@@ -60,7 +119,7 @@ Rust 初回の 90 パーセンタイルは同一ビルドの stdio が 195.38 ms
 
 単発の初回をさらに短縮する候補は、上流のクエリコンパイル時間の改善や、パーサ・クエリの版に対応した事前コンパイル。Tree-sitter 0.27.2 の[公開 C API](https://github.com/tree-sitter/tree-sitter/blob/v0.27.2/lib/include/tree_sitter/api.h) に TSQuery の永続化 API は見当たらない。クエリの省略は着色の範囲を変えるため、同等の高速化に数えない。
 
-## 再現
+### 再現
 
 [プロジェクトのテスト手順](../../README.md) で言語資産を導入する。以下は Linux x86-64、GNU リンカ、Rust 1.98.0、Python 3.12 で実行した例。直接呼び出しのドライバは検証用チェックアウトに一時的に追加し、終了時に取り除く。
 
@@ -76,7 +135,7 @@ python3 -B research/latency/command.py build/bin/biro
 
 公式サーバー単体の計測は `--build` を外す。専用の実行ファイルを調べる場合は `--release "$HOME/.local/share/biro/libexec/kakehashi"` を指定する。Mac ではこの方法を使い、直接呼び出しの測定は Linux に限る。
 
-## 読み方
+### 読み方
 
 - 各入力と経路の順番を固定シードで入れ替え、最初の組を捨てる。各経路につき新しいプロセスを起動する。OS のファイルキャッシュは消さない。各セッションで 11 文書を順に開き、毎回 URI と数値リテラルを変更する。各文書で `didOpen → semanticTokens/full → didClose` を実行し、返った legend とすべてのトークンが経路間で一致することを確認する。差分は追加・削除両方の let の位置も検査する。
 - `release` と `local` は [measure.py](measure.py) で stdio から測る。`spawn` は Popen が戻るまでで、サーバーの初期化完了を意味しない。`initialize` はそこから初期化応答を受信し initialized 通知を送るまで。`ready` は両者の合計。`shutdown` は最後の didClose 送信後から親が終了を確認するまで。Python の wait(timeout=3) のポーリング待ちも含み、サーバー内部の終了処理時間とは区別する。時刻は単調時計で記録する。

@@ -1,6 +1,6 @@
 namespace biro
 
-// Resolve the legend once. Keep only the distinctions used for display.
+// Keep only the distinctions used for display.
 @derive(Copy, std.Eq)
 pub enum Kind {
     Plain, Operator, Declaration, Deprecated, Keyword, String,
@@ -14,18 +14,17 @@ pub struct Span {
     kind: Kind,
 }
 
-priv fn token_kind(name: str) -> Kind {
-    match name {
-        "operator" => .Operator,
-        "keyword" => .Keyword,
-        "string" | "regexp" => .String,
-        "number" | "decorator" => .Number,
-        "function" | "method" | "macro" => .Function,
-        "type" | "class" | "enum" | "interface" | "struct" | "typeParameter" => .Type,
-        "comment" => .Comment,
-        _ => .Plain,
-    }
-}
+// kakehashi v1.1.0 analysis/semantic/legend.rs is pinned by cache/build.py.
+// Only operators use modifier bits for display.
+priv const KINDS: [Kind; 23] = [
+    .Comment, .Keyword, .String, .Number, .String, .Operator, // through operator
+    .Plain, .Type, .Type, .Type, .Type, .Type, .Plain, .Type, // namespace..typeParameter
+    .Function, .Function, .Function, // function, method, macro
+    .Plain, .Plain, .Plain, .Plain, .Plain, .Number, // variable..decorator
+]
+priv const DECLARATION: u32 = 1
+priv const DEPRECATED: u32 = 1 << 4
+priv const MODIFIERS: u32 = (1 << 10) - 1
 
 // Only advance from known scalar boundaries in valid text. Reject a
 // surrogate split or a position beyond the logical end of this line.
@@ -50,20 +49,8 @@ priv fn advance_units(text: str, at: u64, units: u32) -> Option<u64> {
     .Some(i)
 }
 
-pub fn decode_spans(text: str, data: Vec<u32>, types: Vec<str>, modifiers: Vec<str>) -> Option<Vec<Span>> {
+pub fn decode_spans(text: str, data: [u32]) -> Option<Vec<Span>> {
     if data.len() % 5 != 0 || text.len() > 0xFFFFFFFF { return .None }
-    let kinds = Vec.with_capacity<Kind>(types.len())
-    for name in types { kinds.push(token_kind(name)) }
-    let declaration: u32 = 0
-    let deprecated: u32 = 0
-    let allowed: u32 = 0
-    for j in 0..std.num.min(modifiers.len(), 31) {
-        let bit: u32 = 1 << j.to_u32()
-        allowed |= bit
-        if modifiers[j] == "declaration" { declaration |= bit }
-        if modifiers[j] == "deprecated" { deprecated |= bit }
-    }
-
     let spans = Vec.with_capacity<Span>(data.len() / 5)
     let at: u64 = 0
     let previous: u32 = 0
@@ -74,7 +61,7 @@ pub fn decode_spans(text: str, data: Vec<u32>, types: Vec<str>, modifiers: Vec<s
         let length = data[i + 2]
         let index = data[i + 3].to_u64()
         let bits = data[i + 4]
-        if length == 0 || index >= kinds.len() || bits > allowed { return .None }
+        if length == 0 || index >= KINDS.len() || bits > MODIFIERS { return .None }
         // The delta is from the previous start, but our byte cursor
         // already passed its end. This also detects overlapping tokens.
         if lines == 0 {
@@ -89,10 +76,10 @@ pub fn decode_spans(text: str, data: Vec<u32>, types: Vec<str>, modifiers: Vec<s
         }
         let .Some(start) = advance_units(text, at, gap) else { return .None }
         let .Some(end) = advance_units(text, start, length) else { return .None }
-        let kind = kinds[index]
+        let kind = KINDS[index]
         if kind == .Operator {
-            if (bits & deprecated) != 0 { kind = .Deprecated }
-            else if (bits & declaration) != 0 { kind = .Declaration }
+            if (bits & DEPRECATED) != 0 { kind = .Deprecated }
+            else if (bits & DECLARATION) != 0 { kind = .Declaration }
         }
         if kind != .Plain && kind != .Operator {
             spans.push(Span { start: start.to_u32(), end: end.to_u32(), kind: kind })

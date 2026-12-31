@@ -3,4 +3,8 @@ Package {
     version: "0.1.0"
     src: "src"
     entry: "biro.main"
+    ffi: Ffi {
+        symbols: ["biro_tokens"]
+        common: Link { lib_dirs: ["build/cache"], libs: ["biro_tokens"] }
+    }
 }

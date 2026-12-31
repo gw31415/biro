@@ -31,12 +31,12 @@ priv fn name_hint(file: Option<std.path.OsPath>) -> str {
 }
 
 priv fn display_document(move data: std.bytes.Bytes, options: Options, mut out: std.bytes.Bytes)
-    needs { std.sys.Stdio, std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Signals }
-    fails { std.sys.IoError, Interrupted } {
+    needs { std.sys.Stdio, std.sys.Fs, std.sys.Env, std.sys.Process, Kakehashi }
+    fails { std.sys.IoError } {
     if data.len() == 0 { return }
     if eligible(data) {
         let text = data.into_str() ?? ""
-        if watched_highlight(name_hint(options.file), options.language, text)? is .Some(spans) {
+        if highlight(name_hint(options.file), options.language, text) is .Some(spans) {
             if !spans.is_empty() {
                 render(text, spans, mut out)
                 let _ = write_output(out)?
@@ -53,8 +53,8 @@ priv fn display_document(move data: std.bytes.Bytes, options: Options, mut out: 
 }
 
 priv fn advance_input(mut s: Input, count: u64, options: Options) -> bool
-    needs { std.sys.Stdio, std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Signals }
-    fails { std.sys.IoError, Interrupted } {
+    needs { std.sys.Stdio, std.sys.Fs, std.sys.Env, std.sys.Process, Kakehashi }
+    fails { std.sys.IoError } {
     if s.analyzing && s.pending.len() <= DOCUMENT_LIMIT {
         if count != 0 { return true }
         display_document(std.mem.replace(mut s.pending, std.bytes.Bytes.new()), options, mut s.output)?
@@ -70,8 +70,8 @@ priv fn advance_input(mut s: Input, count: u64, options: Options) -> bool
 }
 
 priv fn run_input(options: Options, color: bool)
-    needs { std.sys.Stdio, std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Signals }
-    fails { std.sys.IoError, Interrupted } {
+    needs { std.sys.Stdio, std.sys.Fs, std.sys.Env, std.sys.Process, Kakehashi }
+    fails { std.sys.IoError } {
     let state = Input {
         pending: std.bytes.Bytes.with_capacity(READ_SIZE + 4),
         output: std.bytes.Bytes.new(),

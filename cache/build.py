@@ -1,4 +1,4 @@
-"""Build a single-document kakehashi helper with a pinned Tree-sitter hook."""
+"""Build a single-document kakehashi static library with a pinned Tree-sitter hook."""
 import hashlib
 import json
 import os
@@ -24,6 +24,26 @@ def replace(path, old, new):
     path.write_text(data.replace(old, new))
 
 
+def prefilter_states(query):
+    # Both AnalysisSubgraph initializers zero all unspecified fields. Populate
+    # the filter after predecessor expansion, before any pattern walks. A clear
+    # bit rules out every node with this state. Collisions still go through the
+    # original ordered search and all child, alias and field checks.
+    replace(query, "  Array(AnalysisSubgraphNode) nodes;\n} AnalysisSubgraph;",
+            "  Array(AnalysisSubgraphNode) nodes;\n"
+            "  uint64_t state_bits[16];\n} AnalysisSubgraph;")
+    end = '  }\n\n  #ifdef DEBUG_ANALYZE_QUERY\n    printf("\\nSubgraphs:'
+    replace(query, end, """    for (unsigned j = 0; j < subgraph->nodes.size; j++) {
+      TSStateId state = array_get(&subgraph->nodes, j)->state;
+      subgraph->state_bits[(state >> 6) & 15] |= UINT64_C(1) << (state & 63);
+    }
+""" + end)
+    search = "        unsigned node_index;\n        array_search_sorted_with("
+    replace(query, search, """        if (!(subgraph->state_bits[(successor.state >> 6) & 15] &
+              (UINT64_C(1) << (successor.state & 63)))) continue;
+""" + search)
+
+
 def prepare(stage):
     source = stage / "server"
     tree = stage / "tree-sitter"
@@ -39,6 +59,10 @@ def prepare(stage):
     with tarfile.open(archive) as tar:
         tar.extractall(source, filter="data")
     archive.unlink()
+    # Blood indexes this legend directly. Review its mapping when upgrading.
+    legend = source / "src/analysis/semantic/legend.rs"
+    if hashlib.sha256(legend.read_bytes()).hexdigest() != "0a578a028b8077839b8e0c324e9006edf5c3556aa33df3dac7a8e1e28669f84a":
+        raise RuntimeError("review semantic token legend before updating kakehashi")
     home = Path(os.environ.get("CARGO_HOME", Path.home()/".cargo"))
     host = subprocess.check_output(["rustc", "-vV"], text=True).split("host: ")[1].splitlines()[0]
     subprocess.run(["cargo", "fetch", "--locked", "--target", host], cwd=source, check=True)
@@ -47,10 +71,41 @@ def prepare(stage):
     with tarfile.open(crate) as tar:
         tar.extractall(stage, filter="data")
     (stage / CRATE).rename(tree)
-    shutil.copyfile(HERE/"native.rs", source/"src/native.rs")
+    for name in ("native.rs", "filter.rs"):
+        shutil.copyfile(HERE/name, source/"src"/name)
+    # Compile only detection metadata into the CLI and prefilter impossible
+    # first-line matches. Preserve kakehashi's syntax priority and real regexes.
+    with (source/"build.rs").open("a") as f:
+        f.write((HERE/"metadata.rs").read_text())
+    replace(source/"build.rs", "fn main() {", 'fn main() {\n'
+            '    metadata(&PathBuf::from(env::var_os("OUT_DIR").unwrap()).join("syntax.bin"));')
+    # Reuse the engine's checkpoints without a watchdog thread. A native
+    # grammar or blocking filesystem call can still overrun this deadline.
+    cancel = source/"src/cancel.rs"
+    replace(cancel, "pub(crate) struct CancelToken {",
+            "pub(crate) struct CancelToken {\n    pub deadline: std::time::Instant,")
+    replace(cancel, "inner: tokio_util::sync::CancellationToken::new(),",
+            "deadline: std::time::Instant::now() + crate::BUDGET,\n"
+            "            inner: tokio_util::sync::CancellationToken::new(),")
+    replace(cancel, "self.inner.is_cancelled()",
+            "self.inner.is_cancelled() || std::time::Instant::now() >= self.deadline")
+    heuristic = source/"src/language/heuristic.rs"
+    replace(heuristic, "use syntect::parsing::{Regex, SyntaxSet};",
+            "use syntect::parsing::SyntaxSet;\nuse crate::filter::Regex;")
+    scan = "    for pattern in first_line_patterns(first_line) {"
+    replace(heuristic, scan, "    let line = &crate::filter::Line::new(line);\n" + scan)
+    replace(heuristic, "LazyLock::new(two_face::syntax::extra_newlines)",
+            'LazyLock::new(|| syntect::dumps::from_uncompressed_data('
+            'include_bytes!(concat!(env!("OUT_DIR"), "/syntax.bin"))).expect("validated syntax metadata"))')
+    replace(source/"Cargo.toml", "[dependencies]\n", '[dependencies]\nfancy-regex = "=0.16.2"\n')
+    replace(source/"Cargo.lock", ' "env_logger",\n "filetime",', ' "env_logger",\n "fancy-regex",\n "filetime",')
+
     replace(source/"Cargo.toml", "[package]\n", "[package]\nautolib = false\n")
     with (source/"Cargo.toml").open("a") as f:
-        f.write('\n[[bin]]\nname = "biro-tokens"\npath = "src/native.rs"\n')
+        f.write('\n[build-dependencies]\nfancy-regex = "=0.16.2"\n'
+                'syntect = { version = "5", default-features = false, features = ["dump-create", "regex-fancy", "parsing"] }\n'
+                'two-face = { version = "0.5", default-features = false, features = ["syntect-default-fancy"] }\n')
+        f.write('\n[lib]\ncrate-type = ["staticlib"]\nname = "biro_tokens"\npath = "src/native.rs"\n')
         f.write('\n[patch.crates-io]\ntree-sitter = { path = "../tree-sitter" }\n')
     replace(source/"Cargo.lock", 'source = "registry+https://github.com/rust-lang/crates.io-index"\n'
             f'checksum = "{DIGEST}"\n', "")
@@ -60,6 +115,8 @@ def prepare(stage):
         glue.update(body)
         (tree/"src"/filename).write_bytes(body)
     query = tree / "src/query.c"
+    prefilter_states(query)
+    glue.update(query.read_bytes())
     replace(query, "TSQuery *ts_query_new(", f'#define BIRO_FORMAT "{glue.hexdigest()}"\n'
             '#include "cache.h"\n\nTSQuery *ts_query_new(')
     replace(query, "if (!ts_query__analyze_patterns(self, error_offset))",
@@ -69,7 +126,17 @@ def prepare(stage):
                 '    let mut config = cc::Build::new();\n'
                 '    config.define("_GNU_SOURCE", None);\n'
                 '    config.define("OPENSSL_SUPPRESS_DEPRECATED", None);\n'
-                '    println!("cargo:rustc-link-lib=crypto");')
+                # Use the static OpenSSL archive from this C toolchain.
+                # The final linker will pull only the required SHA objects.
+                """    let archive = config.get_compiler().to_command()
+        .arg("-print-file-name=libcrypto.a").output().ok()
+        .filter(|out| out.status.success())
+        .and_then(|out| String::from_utf8(out.stdout).ok())
+        .map(|name| PathBuf::from(name.trim()))
+        .filter(|path| path.is_absolute() && path.is_file())
+        .expect("Linux requires static OpenSSL libcrypto.a. Install libssl-dev on Debian/Ubuntu or openssl-static on Fedora and check cc -print-file-name=libcrypto.a");
+    println!("cargo:rustc-link-search=native={}", archive.parent().unwrap().display());
+    println!("cargo:rustc-link-lib=static=crypto");""")
 
 
 if __name__ == "__main__":
@@ -80,13 +147,13 @@ if __name__ == "__main__":
     with tempfile.TemporaryDirectory(dir=WORK) as temp:
         stage = Path(temp)
         prepare(stage)
-        build = subprocess.run(["cargo", "build", "--locked", "--release", "--bin", "biro-tokens",
+        build = subprocess.run(["cargo", "build", "--locked", "--release", "--lib",
                                 "--message-format=json-render-diagnostics", "--target-dir", target],
                                check=True, cwd=stage/"server", stdout=subprocess.PIPE, text=True)
         # Cargo configuration may select a target-specific output directory.
         messages = (json.loads(line) for line in build.stdout.splitlines())
-        artifact, = (m["executable"] for m in messages if m["reason"] == "compiler-artifact"
-                     and m["target"]["name"] == "biro-tokens" and m.get("executable"))
-        output = stage/"biro-tokens"
+        artifact, = (m["filenames"][0] for m in messages if m["reason"] == "compiler-artifact"
+                     and m["target"]["name"] == "biro_tokens" and "staticlib" in m["target"]["kind"])
+        output = stage/"libbiro_tokens.a"
         shutil.copy2(artifact, output)
-        output.replace(WORK/"biro-tokens")
+        output.replace(WORK/"libbiro_tokens.a")

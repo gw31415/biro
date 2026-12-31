@@ -1,8 +1,7 @@
-"""Exercise the private query cache across fresh biro-tokens processes against stock LSP."""
+"""Exercise the private query cache across fresh invocations of the installed biro CLI."""
 import argparse
 from concurrent.futures import ThreadPoolExecutor
 import hashlib
-import json
 import os
 from pathlib import Path
 import re
@@ -13,9 +12,8 @@ import subprocess
 import sys
 import tempfile
 
-from probe import MIXED, RUNTIME, request_tokens
+from probe import MIXED
 
-PROFILE = RUNTIME / "kakehashi.toml"
 CANARY = "biro_private_document_37ac91"
 RUST = 'fn main() { let ' + CANARY + ' = "🍣"; }\n'
 CHANGED = RUST.replace("🍣", "new value").replace("main", "different_function")
@@ -45,29 +43,11 @@ def contents(entries):
     return {name: value[2] for name, value in entries.items()}
 
 
-def native_tokens(exe, root, profile, language, text, env):
-    proc = subprocess.run([exe, profile, language, "stdin"], input=text.encode(), cwd=root,
-                          env=env, capture_output=True, check=True, timeout=6)
-    types, mods, result = json.loads(proc.stdout)
-    assert all(isinstance(names, list) and all(isinstance(s, str) for s in names)
-               for names in (types, mods))
-    if result is None:
-        return []
-    data = result["data"]
-    assert isinstance(data, list) and all(type(n) is int and 0 <= n < 2**31 for n in data)
-    lines = [line.encode("utf-16-le") for line in text.split("\n")]
-    rows = []
-    row = col = end = 0
-    for dy, dx, length, kind, bits in zip(*[iter(data)] * 5, strict=True):
-        row += dy
-        col = dx if dy else col + dx
-        assert dy or col >= end
-        end = col + length
-        assert length and 2 * end <= len(lines[row]) and bits < 1 << len(mods)
-        token = lines[row][2 * col:2 * end].decode("utf-16-le")
-        names = [types[kind], *(m for i, m in enumerate(mods) if bits & (1 << i))]
-        rows.append((row, col, ".".join(names), token))
-    return rows
+def highlighted(text):
+    name = text.split()[1].split("(")[0]
+    value = text.split('"')[1]
+    return (f'\x1b[35mfn\x1b[0m \x1b[34m{name}\x1b[0m() {{ \x1b[35mlet\x1b[0m '
+            f'{CANARY} = \x1b[33m"{value}"\x1b[0m; }}\n').encode()
 
 
 def invalid_records(name, data):
@@ -82,7 +62,7 @@ def invalid_records(name, data):
         yield hashlib.sha256(bytes.fromhex(name) + broken).digest() + broken
 
 
-def run(root, cached, stock):
+def run(root, cached):
     env = os.environ.copy()
 
     def isolate(label):
@@ -91,20 +71,22 @@ def run(root, cached, stock):
         env["XDG_CACHE_HOME"] = str(home)
         return home / "biro/queries-v1"
 
-    def tokens(exe, text=RUST, profile=PROFILE, language="rust"):
-        if exe == stock:
-            return request_tokens(exe, root, profile, "stdin", language, text)
-        return native_tokens(exe, root, profile, language, text, env)
+    def render(exe, text=RUST, language="rust"):
+        proc = subprocess.run([exe, "--color=always", "-l", language],
+                              input=text.encode(), cwd=root, env=env,
+                              capture_output=True, check=True, timeout=6)
+        assert not proc.stderr, proc.stderr[:200]
+        assert re.sub(rb"\x1b\[[0-9;]+m", b"", proc.stdout) == text.encode()
+        return proc.stdout
 
     cache = isolate("serial")
-    assert not tokens(cached, language="biro-unregistered-language")
-    assert not tokens(cached, " \n")
-    original = tokens(stock)
-    changed = tokens(stock, CHANGED)
-    assert (0, 12, "keyword", "let") in original and changed and changed != original
-    assert tokens(cached) == original
+    assert render(cached, language="biro-unregistered-language") == RUST.encode()
+    assert render(cached, " \n") == b" \n"
+    original = highlighted(RUST)
+    changed = highlighted(CHANGED)
+    assert render(cached) == original
     initial = snapshot(cache)
-    assert tokens(cached, CHANGED) == changed
+    assert render(cached, CHANGED) == changed
     assert snapshot(cache) == initial, "a new document rewrote the query cache"
 
     # Test both a truncated record and a same-size bit flip.
@@ -113,46 +95,50 @@ def run(root, cached, stock):
             damaged = bytearray(data)
             damaged[len(data) // 2] ^= 1
             (cache / name).write_bytes(data[:3] if truncate else damaged)
-        assert tokens(cached) == original
+        assert render(cached) == original
         assert contents(snapshot(cache)) == contents(initial), "cache not repaired"
 
     name, data = max(contents(initial).items(), key=lambda item: len(item[1]))
     entry = cache / name
     for malformed in invalid_records(name, data):
         entry.write_bytes(malformed)
-        assert tokens(cached) == original
+        assert render(cached) == original
         assert entry.read_bytes() == data, "accepted a structurally invalid record"
 
     # An unsafe file must be left alone, even if it otherwise needs repair.
     entry.write_bytes(b"damaged")
     entry.chmod(0o644)
-    assert tokens(cached) == original
+    assert render(cached) == original
     assert entry.read_bytes() == b"damaged" and stat.S_IMODE(entry.stat().st_mode) == 0o644
     entry.chmod(0o600)
-    assert tokens(cached) == original
+    assert render(cached) == original
     assert entry.read_bytes() == data
 
-    mixed = tokens(stock, MIXED, language="diff")
-    assert {(4, 5, "keyword", "let"), (5, 5, "keyword", "let"),
-            (10, 1, "keyword", "def"), (11, 5, "function", "g")} <= set(mixed)
-    assert tokens(cached, MIXED, language="diff") == mixed
+    mixed = render(cached, MIXED, language="diff")
+    for token in (b"\x1b[35mlet", b"\x1b[35mdef"):
+        assert mixed.count(token) == 2
+    assert b"\x1b[34mg\x1b[0m" in mixed
     expanded = snapshot(cache)
     assert initial.keys() < expanded.keys(), "missing new language entries"
-    assert tokens(cached, MIXED, language="diff") == mixed
+    assert render(cached, MIXED, language="diff") == mixed
     assert snapshot(cache) == expanded
 
     # Change only query bytes, preserving path, length, and timestamps.
-    profile = root / PROFILE.name
-    shutil.copyfile(PROFILE, profile)
-    query = root / "queries/rust/highlights.scm"
+    private = root / "bin/biro"
+    private.parent.mkdir()
+    shutil.copy2(cached, private)
+    share = root / "share/biro"
+    share.mkdir(parents=True)
+    shutil.copy2(cached.parents[1] / "share/biro/kakehashi.toml", share)
+    query = share / "queries/rust/highlights.scm"
     query.parent.mkdir(parents=True)
     query.write_text('"let" @keyword\n')
-    assert tokens(cached, profile=profile) == tokens(stock, profile=profile) == [(0, 12, "keyword", "let")]
+    assert render(private) == RUST.replace("let", "\x1b[35mlet\x1b[0m").encode()
     before = snapshot(cache)
     stamp = query.stat()
     query.write_text('"let" @comment\n')
     os.utime(query, ns=(stamp.st_atime_ns, stamp.st_mtime_ns))
-    assert tokens(cached, profile=profile) == tokens(stock, profile=profile) == [(0, 12, "comment", "let")]
+    assert render(private) == RUST.replace("let", "\x1b[2mlet\x1b[0m").encode()
     assert snapshot(cache).keys() - before.keys(), "query change did not produce a new key"
 
     if sys.platform == "linux":
@@ -170,7 +156,7 @@ def run(root, cached, stock):
             for marker in (b"A", b"B"):
                 local.write_bytes(grammar.read_bytes() + marker)
                 os.utime(local, (1, 1))
-                assert tokens(cached) == original
+                assert render(cached) == original
                 keys = snapshot(private).keys()
                 if marker == b"A":
                     previous = keys
@@ -181,23 +167,23 @@ def run(root, cached, stock):
     # Race cold writers, then confirm another process reuses the complete files.
     parallel = isolate("parallel")
     with ThreadPoolExecutor(max_workers=4) as workers:
-        assert list(workers.map(tokens, [cached] * 4)) == [original] * 4
+        assert list(workers.map(render, [cached] * 4)) == [original] * 4
     written = snapshot(parallel)
     assert contents(written) == contents(initial)
-    assert tokens(cached, CHANGED) == changed
+    assert render(cached, CHANGED) == changed
     assert snapshot(parallel) == written
 
     unsafe = isolate("unsafe")
     unsafe.mkdir(mode=0o700, parents=True)
     unsafe.chmod(0o777)
-    assert tokens(cached) == original
+    assert render(cached) == original
     assert not list(unsafe.iterdir()), "wrote into an unsafe directory"
     link = isolate("symlink")
     link.parent.mkdir(mode=0o700)
     target = root / "target"
     target.mkdir(mode=0o700)
     link.symlink_to(target, target_is_directory=True)
-    assert tokens(cached) == original
+    assert render(cached) == original
     assert link.is_symlink() and not list(target.iterdir()), "followed a cache symlink"
 
     suffix = "Library/Caches" if sys.platform == "darwin" else ".cache"
@@ -209,18 +195,15 @@ def run(root, cached, stock):
             env.pop("XDG_CACHE_HOME", None)
         else:
             env["XDG_CACHE_HOME"] = ""
-        assert tokens(cached) == original
+        assert render(cached) == original
         assert contents(snapshot(home / suffix / "biro/queries-v1")) == contents(initial)
     print("query cache: reuse, repair, injections, invalidation, concurrency, permissions, defaults passed")
 
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("cached", type=Path, help="path to biro-tokens")
-    parser.add_argument("stock", type=Path, help="path to unmodified kakehashi 1.1.0")
+    parser.add_argument("cached", type=Path, help="path to installed bin/biro")
     args = parser.parse_args()
-    if not args.stock.is_file():
-        parser.error("pass the stock kakehashi 1.1.0 executable")
     if not __debug__:
         parser.error("run without -O")
     if "KAKEHASHI_DATA_DIR" not in os.environ:
@@ -231,4 +214,4 @@ if __name__ == "__main__":
     if not os.path.isabs(os.environ["KAKEHASHI_DATA_DIR"]):
         parser.error("KAKEHASHI_DATA_DIR must be absolute")
     with tempfile.TemporaryDirectory() as work:
-        run(Path(work).resolve(), args.cached.resolve(strict=True), args.stock.resolve(strict=True))
+        run(Path(work).resolve(), args.cached.resolve(strict=True))

@@ -8,7 +8,7 @@ test "virtual name takes the final path component only" {
 }
 
 test "probe one byte past the document limit, then stream with bounded reads" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, Kakehashi } {
         provide { std.sys.Stdio.Capture } {
             let options = Options { file: .None, color: .Always, language: "plaintext" }
             let bytes: Vec<u8> = Vec.filled(DOCUMENT_LIMIT, 65)

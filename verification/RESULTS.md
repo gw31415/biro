@@ -1,4 +1,29 @@
-# biro 0.1.0 の実測
+# biro 0.1.0 の検証
+
+## 直接リンク版の結果（Linux x86-64）
+
+Blood の単体試験 11 件、CLI 試験 6 件、導入済み言語を使う結合試験 12 件がすべて成功した。クエリキャッシュの試験も通過した。
+
+## 現行版の再現手順
+
+[ビルド環境と言語の準備](../README.md)に従い、リポジトリ直下で実行する。言語資産を共有する場合は導入から測定まで `KAKEHASHI_DATA_DIR` に同じ絶対パスを指定する。
+
+```sh
+make
+make check
+make test
+make integration
+make bench
+```
+
+- [CLI 試験](cli.py) は引数、入力上限、無色時の可視化、設定やパーサの異常、入出力を検査する。`--real` では端末、言語判定、埋め込み、外部コマンドの不使用、解析中のシグナルも確認する。
+- [キャッシュ試験](cache.py) は再利用、破損時の再生成、更新、並行書き込み、権限、既定の保存先を調べる。Python の assert を有効にする。
+- [単体の時間測定](bench.py) は各入力の本文と必要な色を確認後、標準出力を /dev/null に向けてプロセスの起動から終了までを測る。旧版と比較する場合は[対にして測る手順](../research/latency/README.md)を使う。
+
+## 過去の記録（外部 LSP 版）
+
+以下は同じ版番号を使っていた旧実装の記録。試験数、起動プロセス、所要時間、参照先のコードと手順はいずれも当時のもの。
+
 
 Linux x86-64、Blood 0.0.28、Clang 19、kakehashi 1.1.0 で確認。手順は [README](../README.md) に記載。
 
@@ -7,7 +32,7 @@ Linux x86-64、Blood 0.0.28、Clang 19、kakehashi 1.1.0 で確認。手順は [
 - 実サーバーとの結合試験は 2 件が成功。1 件は 8 言語の混在する差分について旧新両方の色を照合。もう 1 件は自動判定、言語切り替え、絵文字、shebang、未知の拡張子を含む 6 入力の照合。SGR を取り除いた本文の一致も検査した。
 - 空のデータ領域で Rust を明示し、`strace -ff -e trace=execve,connect` で実行を追跡した。起動したのは biro と kakehashi の 2 つ。接続は観測されず、本文を無色で表示した。
 
-## 性能
+### 性能
 
 [bench.py](bench.py) を `make bench` で実行した。Blood 既定の x86-64-v3、release ビルド。各入力の出力を一度照合し、その後 9 回の実時間を計測した。毎回プロセスを新規起動し、出力先は /dev/null。着色時は kakehashi の起動から終了、パイプでは Python からの転送も含む。ファイルはページキャッシュに載った状態で、実際の端末の描画時間は含まない。
 
@@ -26,11 +51,11 @@ Linux x86-64、Blood 0.0.28、Clang 19、kakehashi 1.1.0 で確認。手順は [
 
 ---
 
-## Language Injection の検証
+### Language Injection の検証
 
 **結論**　kakehashi 1.1.0 が返す semantic tokens だけで差分記号と行内コードを色分けできた。標準の Diff クエリに、表示用のキャプチャ割り当てと拡張子別の注入クエリを加えた。行をまたぐ正確な旧新の構文解析は今回の方式の対象外。
 
-## 再現条件
+### 再現条件
 
 Linux x86-64、Python 3.12.14、[kakehashi 1.1.0](https://github.com/atusy/kakehashi/releases/tag/v1.1.0) を使用。以下はプロジェクト直下で実行する検証手順。パーサの導入時だけダウンロードとコンパイルを伴う。信頼できる実行ファイルと空の作業領域を使う。
 
@@ -45,7 +70,7 @@ timeout 30s python3 verification/probe.py
 
 [probe.py](probe.py) は検証用の小さな LSP クライアント。Python は製品の実行依存に含めない。各ケースで新しいサーバーに 1 回だけ didOpen を送り、最初の full 応答を検査する。出力形式はケース名と `[行, UTF-16 開始列, 種別.修飾子, 本文]` の配列。行と列は 0 起点。失敗は非ゼロ終了。既知の制約を再現するケースでは誤着色そのものを観測条件にしている。kakehashi の更新で挙動が改善した場合は期待値も見直す。
 
-## 観測結果
+### 観測結果
 
 14 ケースを 3 回連続で実行し、各回の全出力が一致した。実行時のファイルと ID は [入力フィクスチャ](probe.py) に収録した。
 
@@ -68,7 +93,7 @@ timeout 30s python3 verification/probe.py
 
 別途、Diff のパーサとクエリだけを置いたデータ領域でも `PATCH` を確認した。Rust が未導入でも変更行は mapping と同じ種別で返った。
 
-### 位置と色の関係
+#### 位置と色の関係
 
 mixed の行 5 は `+    let x = 2;`。実際の応答を抜粋する。
 
@@ -82,14 +107,14 @@ mixed の行 5 は `+    let x = 2;`。実際の応答を抜粋する。
 
 行頭の記号と空白は親の Diff に残り、コード内の区間は子の Rust が担当した。位置は最初から表示用文書の座標だったため、biro に行の再配置や記号幅の補正を持ち込まずに済む。
 
-## 挙動を裏付けるソース
+### 挙動を裏付けるソース
 
 - [標準の対応表](https://github.com/atusy/kakehashi/blob/v1.1.0/src/config/defaults.rs) では `diff.plus` と `diff.minus` の出力先が空。導入した Diff の標準 injections.scm は comment のみを指定していた。
 - [言語解決](https://github.com/atusy/kakehashi/blob/v1.1.0/src/language/injection/language.rs) は固定名、info string、`@injection.language` を扱う。追加実験では `#gsub!` による `.rs` → `rust` の明示的な変換でも注入できた。現行の配布クエリでは `#gsub!` で末尾名または拡張子を渡し、kakehashi に言語 ID の解決を任せた。
 - [結合処理](https://github.com/atusy/kakehashi/blob/v1.1.0/src/analysis/semantic/parallel.rs) は言語名とパターン番号をキーにしている。ファイル・ハンクの境界はそのキーに含まれない。
 - [tree-sitter-diff の文法](https://github.com/tree-sitter-grammars/tree-sitter-diff/blob/3f1a49f4033c037654cae6c5826d0d4a447f53cc/grammar.js) では command を伴う block と、source 直下に並ぶ行で木の形が異なる。今回のクエリは後者を対象とする。
 
-### 資産の版
+#### 資産の版
 
 `language install` が参照するパーサとクエリは変わり得る。今回のパーサ定義の revision は diff が `3f1a49f4033c037654cae6c5826d0d4a447f53cc`、rust が `77a3747266f4d621d0757825e6b11edcbf991ca5`、python が `v0.25.0`。照合用に導入した各クエリの SHA-256 を記す。
 
@@ -102,6 +127,6 @@ b21b3433d80ebee91134d68a9db9d3a4964799fd94296cbef232c76e46acfcf1  rust/injection
 8558299709200b21d496890e4799153dc069bf302ce1545d23f70a0869c8b65d  python/injections.scm
 ```
 
-## シェルの個別試験
+### シェルの個別試験
 
 fish 4.0.2 と代替の biro を使い、[idiff](../examples/idiff.fish) の同一入力・差分あり・先頭がハイフンの存在しないファイル・biro の異常終了・biro 未導入で終了値 0、1、2、2、2 を確認した。[bview](../examples/bview.fish) は擬似端末と代替ページャで、未設定、引数付き、NO_COLOR、TERM=dumb、cat、空、リダイレクト、ページャ失敗、biro 失敗の 9 ケースを確認した。実際の Blood バイナリとの組み合わせでも [fish.py](fish.py) の試験が通った。

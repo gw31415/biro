@@ -1,0 +1,23 @@
+namespace biro
+
+// Slices cross the C ABI as pointer/length pairs. The call is synchronous
+// and retains no pointers. The return value counts u32 words, or -1 on error.
+extern service Kakehashi {
+    fn tokens(profile: [u8], language: [u8], name: [u8], text: [u8], mut words: [u32]) -> i64 = "biro_tokens"
+}
+
+priv fn highlight(name: str, language: str, text: str) -> Option<Vec<Span>>
+    needs { std.sys.Process, std.sys.Fs, std.sys.Env, Kakehashi } {
+    if std.sys.Env.var_bytes("KAKEHASHI_DATA_DIR") is .Some(dir) {
+        let path = dir.to_str() ?? return .None
+        if !path.starts_with("/") { return .None }
+    }
+    let profile = profile_path()
+    if profile.is_empty() { return .None }
+
+    // Nonempty, disjoint tokens occupy at least one source byte each.
+    let words: Vec<u32> = Vec.filled(text.len() * 5, 0)
+    let count = Kakehashi.tokens(profile, language, name, text, mut words)
+    if count < 0 || count.to_u64() > words.len() { return .None }
+    decode_spans(text, words[0..count.to_u64()])
+}

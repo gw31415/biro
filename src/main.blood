@@ -66,7 +66,7 @@ priv fn use_color(mode: ColorMode) -> bool needs { std.sys.Stdio, std.sys.Env } 
     }
 }
 
-pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Signals } {
+pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Env, std.sys.Process } {
     let args = std.os.args_bytes()
     if args.len() == 1 {
         let arg = args[0].to_str() ?? ""
@@ -79,9 +79,10 @@ pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Env, std.sys.Proc
         std.sys.Stdio.eprintln("biro: invalid arguments. Try 'biro --help'.")
         return 2
     }
-    run_input(options, use_color(options.color)) catch {
-        Interrupted { status } => return status,
-        std.sys.IoError { .. } => return io_error(),
+    provide { Kakehashi } {
+        run_input(options, use_color(options.color)) catch {
+            std.sys.IoError { .. } => return io_error(),
+        }
     }
     0
 }

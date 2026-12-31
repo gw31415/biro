@@ -19,25 +19,3 @@ pub fn profile_path() -> str needs { std.sys.Process, std.sys.Fs } {
     }
     if profile.is_empty() { "" } else { path }
 }
-
-// A missing tool permits fallback. A broken installation does not.
-priv struct Backend {
-    exe: str
-    native: bool
-}
-
-priv fn backend(profile: str) -> Option<Backend> needs { std.sys.Fs, std.sys.Env } {
-    if !profile.starts_with("/") { return .None }
-    let dir = std.path.parent_in(std.path.host_flavor(), profile) ?? return .None
-    for tool in ["libexec/biro-tokens", "libexec/kakehashi"] {
-        let bundled = std.path.join(dir, tool)
-        let _ = std.sys.Fs.lstat(bundled) catch {
-            std.sys.IoError { kind: std.sys.IoKind.NotFound, .. } => continue,
-            std.sys.IoError { .. } => return .None,
-        }
-        let .Some(exe) = std.sys.which(bundled, .BinaryOnly) else { return .None }
-        return .Some(Backend { exe: move exe, native: tool == "libexec/biro-tokens" })
-    }
-    let .Some(exe) = std.sys.which("kakehashi", .BinaryOnly) else { return .None }
-    .Some(Backend { exe: move exe, native: false })
-}
