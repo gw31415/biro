@@ -31,7 +31,7 @@ priv fn name_hint(file: Option<std.path.OsPath>) -> str {
     std.bytes.to_str(name) ?? "stdin"
 }
 
-priv fn advance_input(mut s: Input, count: u64, options: Options) -> bool
+priv fn advance_input(mut s: Input, count: u64, options: Options, file: Option<std.path.OsPath>) -> bool
     needs { std.sys.Stdio, Kakehashi }
     fails { std.sys.IoError } {
     let used = complete_prefix(s.pending, count == 0)
@@ -41,13 +41,12 @@ priv fn advance_input(mut s: Input, count: u64, options: Options) -> bool
         if clean(s.pending.view_range(s.checked, used)) {
             s.checked = used
             if count != 0 { return true }
-            if used == 0 { return false }
-            if !prepare(options, s.pending, mut s.output) {
+            if used == 0 { return true }
+            if !prepare(options, file, s.pending, mut s.output) {
                 std.sys.Stdio.eprintln("biro: highlighting unavailable")
             }
-            if s.output.is_empty() { let _ = write_output(s.pending)? }
-            else { let _ = write_output(s.output)? }
-            return false
+            if s.output.is_empty() { return write_output(s.pending)? }
+            return write_output(s.output)?
         }
     }
     // Flush the verified prefix once on an unsafe or over-budget read.
@@ -63,10 +62,13 @@ priv fn advance_input(mut s: Input, count: u64, options: Options) -> bool
     s.checked = 0
     s.analyzing = false
     s.pending.consume(used)
-    keep && count != 0
+    keep
 }
 
-priv fn run_input(options: Options, color: bool)
+@derive(Copy)
+priv enum InputResult { Done, BrokenPipe, ReadError }
+
+priv fn run_input(options: Options, file: Option<std.path.OsPath>, color: bool) -> InputResult
     needs { std.sys.Stdio, std.sys.Fs, Kakehashi }
     fails { std.sys.IoError } {
     let state = Input {
@@ -75,19 +77,22 @@ priv fn run_input(options: Options, color: bool)
         checked: 0,
         analyzing: color,
     }
-    if options.file is .Some(path) {
-        let fd = std.sys.Fs.open_os(path, .Read)?
+    if file is .Some(path) {
+        let fd = std.sys.Fs.open_os(path, .Read) catch { std.sys.IoError { .. } => return .ReadError }
         defer std.sys.Fs.close_quiet(move fd)
         loop {
             let want = read_budget(state)
-            let count = std.sys.Fs.read_some_max(fd, mut state.pending, want)?
-            if !advance_input(mut state, count, options)? { break }
+            let count = std.sys.Fs.read_some_max(fd, mut state.pending, want) catch { std.sys.IoError { .. } => return .ReadError }
+            if !advance_input(mut state, count, options, file)? { return .BrokenPipe }
+            if count == 0 { break }
         }
     } else {
         loop {
             let want = read_budget(state)
-            let count = std.sys.Stdio.read_in_max(mut state.pending, want)?
-            if !advance_input(mut state, count, options)? { break }
+            let count = std.sys.Stdio.read_in_max(mut state.pending, want) catch { std.sys.IoError { .. } => return .ReadError }
+            if !advance_input(mut state, count, options, file)? { return .BrokenPipe }
+            if count == 0 { break }
         }
     }
+    .Done
 }

@@ -158,11 +158,11 @@ priv fn render(text: [u8], words: [u32], mut out: std.bytes.Bytes) {
     if cursor < text.len() { out.push_bytes(text[cursor..text.len()]) }
 }
 
-priv fn prepare(options: Options, text: [u8], mut out: std.bytes.Bytes) -> bool
+priv fn prepare(options: Options, file: Option<std.path.OsPath>, text: [u8], mut out: std.bytes.Bytes) -> bool
     needs { Kakehashi } {
     // One style per source byte plus bounded zero-width controls.
     let words: Vec<u32> = Vec.filled(3 * (text.len() + event_limit(text.len())), 0)
-    let count = Kakehashi.tokens(options.language, name_hint(options.file), text, mut words, mode(options))
+    let count = Kakehashi.tokens(options.language, name_hint(file), text, mut words, mode(options))
     if count == 0 { return true }
     if count < 0 || count.to_u64() > words.len() { return false }
     let plan = words[0..count.to_u64()]

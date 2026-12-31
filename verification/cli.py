@@ -88,7 +88,7 @@ class CLI(Fixture):
     def test_options(self):
         self.assertIn(b"--color", self.cli("-h"))
         self.assertEqual(self.cli("--help"), self.cli("-h"))
-        for args in [("-q",), ("a", "b"), ("--language",), ("-l", ".."),
+        for args in [("-q",), ("--language",), ("-l", ".."),
                      ("-l", "a/b"), ("--help", "-"), ("-l", "x", "-l", "y"),
                      ("--color=nope",), ("--color=never", COLOR)]:
             self.assertEqual(self.cli(*args, code=2, err=True), b"")
@@ -97,6 +97,17 @@ class CLI(Fixture):
         self.assertEqual(self.cli("--color=never"), SAMPLE)
         self.assertEqual(self.cli(COLOR, data=b""), b"")
         self.assertFalse(any(self.cache.iterdir()))
+
+    def test_concatenation(self):
+        (self.root / "first").write_bytes(b"left")
+        (self.root / "empty").touch()
+        (self.root / "--help").write_bytes(b"right\n")
+        for mode in ("--color=never", COLOR):
+            self.assertEqual(self.cli(mode, "--", "first", "empty", "-", "--help", "-", "first",
+                                      data=b"middle"), b"leftmiddleright\nleft")
+            self.assertEqual(self.cli(mode, "first", "first", data=b"ignored"), b"leftleft")
+            self.assertEqual(self.cli(mode, "first", "missing", "-", "first", data=b"!",
+                                      code=1, err=True), b"left!left")
 
     def test_unavailable(self):
         args = (COLOR, "-l", "rust")
@@ -403,6 +414,19 @@ class Real(Fixture):
         (self.root / name).write_bytes(SAMPLE)
         self.assertEqual(self.cli(COLOR, "--", name, data=b"ignored"), HIGHLIGHTED)
         self.assertEqual(self.cli(COLOR, "--language", "rust"), HIGHLIGHTED)
+
+    def test_per_file_highlighting(self):
+        rust = self.root / "first.rs"
+        python = self.root / "second.py"
+        rust.write_bytes(SAMPLE.rstrip())
+        python.write_bytes(b"def hi(): pass\n")
+        first = self.cli(COLOR, "-l", "rust", rust)
+        second = self.cli(COLOR, "-l", "python", python)
+        self.assertIn(KEYWORD, first)
+        self.assertIn(b"\x1b[35mdef", second)
+        self.assertEqual(self.cli(COLOR, rust, "-", python, data=b" / "), first + b" / " + second)
+        self.assertEqual(self.cli(COLOR, "-l", "plaintext", rust, python),
+                         rust.read_bytes() + python.read_bytes())
 
     def test_detection(self):
         script = "#!/usr/bin/env python3\r\ndef hi(): pass\r\n"

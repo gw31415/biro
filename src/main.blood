@@ -1,6 +1,6 @@
 namespace biro
 
-priv const USAGE: str = "Usage: biro [-l LANG | --language LANG] [--color=auto|always|never] [--] [FILE|-]\n       biro -h | --help\n"
+priv const USAGE: str = "Usage: biro [-l LANG | --language LANG] [--color=auto|always|never] [--] [FILE|-]...\n       biro -h | --help\n"
 
 @derive(Copy)
 priv enum ColorMode { Auto, Always, Never }
@@ -9,7 +9,7 @@ priv struct Options {
     language: str,
     color: ColorMode,
     explicit: bool,
-    file: Option<std.path.OsPath>,
+    files: Vec<Option<std.path.OsPath>>,
 }
 
 priv fn valid_language(id: str) -> bool {
@@ -24,7 +24,7 @@ priv fn valid_language(id: str) -> bool {
 priv fn parse_options(args: Vec<std.bytes.Bytes>) -> Option<Options> {
     let color: Option<ColorMode> = .None
     let language: Option<str> = .None
-    let file: Option<std.path.OsPath> = .None
+    let files: Vec<Option<std.path.OsPath>> = []
     let positional = false
     let i: u64 = 0
     while i < args.len() {
@@ -46,17 +46,15 @@ priv fn parse_options(args: Vec<std.bytes.Bytes>) -> Option<Options> {
                 _ => return .None,
             }
         } else {
-            if file.is_some() { return .None }
             if !positional && args[i].len() > 1 && args[i].byte(0) == 45 { return .None }
-            file = .Some(std.path.OsPath.from_bytes(args[i]))
+            if arg == "-" { files.push(.None) }
+            else { files.push(.Some(std.path.OsPath.from_bytes(args[i]))) }
         }
         i += 1
     }
-    if file is .Some(path) {
-        if path == std.path.OsPath.from_str("-") { file = .None }
-    }
+    if files.is_empty() { files.push(.None) }
     let explicit = language.is_some()
-    .Some(Options { explicit, language: language.unwrap_or("plaintext"), color: color.unwrap_or(.Auto), file })
+    .Some(Options { explicit, language: language.unwrap_or("plaintext"), color: color.unwrap_or(.Auto), files })
 }
 
 priv fn use_color(mode: ColorMode) -> bool needs { std.sys.Stdio, std.sys.Env } {
@@ -81,12 +79,18 @@ pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Env } {
         std.sys.Stdio.eprintln("biro: invalid arguments. Try 'biro --help'.")
         return 2
     }
+    let color = use_color(options.color)
+    let status: u8 = 0
     provide { Kakehashi } {
-        run_input(options, use_color(options.color)) catch {
-            std.sys.IoError { .. } => return io_error(),
+        for file in options.files {
+            let result = run_input(options, file, color) catch {
+                std.sys.IoError { .. } => return io_error(),
+            }
+            if result is .BrokenPipe { return status }
+            if result is .ReadError { status = io_error() }
         }
     }
-    0
+    status
 }
 
 priv fn io_error() -> u8 needs { std.sys.Stdio } {

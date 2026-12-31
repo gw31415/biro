@@ -16,26 +16,26 @@ test "default language is inferred, explicit options preserve names" {
     if defaults is .Some(o) {
         assert o.language == "plaintext"
         assert o.color is .Auto
-        assert o.file.is_none()
+        assert o.files.len() == 1
+        assert o.files[0].is_none()
     }
     let explicit = parse_words(["--language", "C++", "--color=always", "--", "--help"])
     assert explicit.is_some()
     if explicit is .Some(o) {
         assert o.language == "C++"
         assert o.color is .Always
-        assert name_hint(o.file) == "--help"
+        assert name_hint(o.files[0]) == "--help"
     }
     assert parse_words(["-", "-l", "diff"]).is_some()
 }
 
-test "reject invalid IDs, repeated options, extra operands and mixed help" {
+test "reject invalid IDs, repeated options, and mixed help" {
     for id in ["", ".", "..", "a/b", "a\\b", "r\nt", "x\u{85}", "--help"] {
         assert parse_words(["-l", id.clone()]).is_none()
     }
     assert parse_words(["--language"]).is_none()
     assert parse_words(["--help", "file"]).is_none()
     assert parse_words(["--bad"]).is_none()
-    assert parse_words(["-", "-"]).is_none()
     assert parse_words(["--color=always", "--color=always"]).is_none()
     assert parse_words(["--color=random"]).is_none()
     assert parse_words(["-l", "go", "--language", "go"]).is_none()
@@ -68,4 +68,18 @@ test "reject removed display options unless passed as filenames" {
         assert parse_words(["--", arg.clone()]).is_some()
     }
     assert parse_words(["-y", "-W", "20"]).is_none()
+}
+
+test "operands retain order, repeated stdin and literal names after double dash" {
+    let parsed = parse_words(["one.rs", "-", "-l", "go", "two", "-", "--", "-h"])
+    assert parsed.is_some()
+    if parsed is .Some(o) {
+        assert o.language == "go"
+        assert o.files.len() == 5
+        assert name_hint(o.files[0]) == "one.rs"
+        assert o.files[1].is_none()
+        assert name_hint(o.files[2]) == "two"
+        assert o.files[3].is_none()
+        assert name_hint(o.files[4]) == "-h"
+    }
 }
