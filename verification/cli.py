@@ -315,6 +315,17 @@ class Real(Fixture):
                 for n in (3, 4):
                     self.assertIn(token, lines[i * 5 + n])
 
+    def test_injection_thresholds(self):
+        for count, size in [(63, 2047), (64, 2047), (63, 2048), (64, 2048)]:
+            with self.subTest(regions=count, size=size):
+                header = f"--- x.rs\n+++ y.rs\n@@ -0,0 +1,{count} @@\n".encode()
+                patch = header + (b"+" + SAMPLE) * count
+                patch = patch[:-1].ljust(size - 1) + b"\n"
+                self.assertEqual(len(patch), size)
+                out = self.cli(COLOR, "-l", "diff", data=patch)
+                self.assertEqual(SGR.sub(b"", out), patch)
+                self.assertEqual(out.count(KEYWORD), count)
+
     def test_nested_diff_blocks(self):
         patch = ("diff -u a.rs b.py\n" + probe.RENAME +
                  "diff -u a.zzz b.zzz\n" + probe.PATCH.replace(".rs", ".zzz") +

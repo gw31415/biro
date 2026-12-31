@@ -89,6 +89,12 @@ def prepare(stage):
             "            inner: tokio_util::sync::CancellationToken::new(),")
     replace(cancel, "self.inner.is_cancelled()",
             "self.inner.is_cancelled() || std::time::Instant::now() >= self.deadline")
+    # A one-shot CLI pays Rayon startup on every invocation. Keep small
+    # injections serial unless many regions or long lines justify the pool.
+    replace(source/"src/analysis/semantic/parallel.rs",
+            "miss_indices.len() >= PARALLEL_THRESHOLD {",
+            "miss_indices.len() >= PARALLEL_THRESHOLD"
+            " && (host_text.len() >= 2048 || miss_indices.len() >= 64) {")
     heuristic = source/"src/language/heuristic.rs"
     replace(heuristic, "use syntect::parsing::{Regex, SyntaxSet};",
             "use syntect::parsing::SyntaxSet;\nuse crate::filter::Regex;")
