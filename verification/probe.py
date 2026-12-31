@@ -5,6 +5,7 @@ from pathlib import Path
 import shutil
 import subprocess
 import tempfile
+import threading
 
 RUNTIME = Path(__file__).resolve().parents[1] / "runtime"
 TYPES = ("namespace type class enum interface struct typeParameter parameter variable "
@@ -91,6 +92,8 @@ def request_tokens(exe, root, config, name, lang, text):
                 raise RuntimeError(msg)
             return msg["result"]
 
+    deadline = threading.Timer(10, proc.kill)
+    deadline.start()
     try:
         caps = {"general": {"positionEncodings": ["utf-16"]}, "textDocument": {
             "semanticTokens": dict(requests={"full": True}, tokenTypes=TYPES,
@@ -112,6 +115,7 @@ def request_tokens(exe, root, config, name, lang, text):
         proc.stdin.close()
         assert proc.wait(timeout=2) == 0
     finally:
+        deadline.cancel()
         if proc.poll() is None:
             proc.kill()
         proc.wait()

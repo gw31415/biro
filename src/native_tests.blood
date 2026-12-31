@@ -1,0 +1,25 @@
+namespace biro
+
+test "native responses reuse the UTF-16 token decoder" {
+    let data = r#"[["keyword"],[],{"data":[0,2,3,0,0]}]"#
+    let spans = parse_native(data, "🍣let")?
+    assert spans.len() == 1
+    assert spans[0].start == 4 && spans[0].end == 7 && spans[0].kind == .Keyword
+    assert parse_native(r#"[["keyword"],[],null]"#, "let")?.is_empty()
+    assert parse_native(r#"[["keyword"],[],{"data":[]}]"#, "let")?.is_empty()
+}
+
+test "reject malformed native output and invalid coordinates" {
+    for invalid in [
+        "", "{}", "[]", "[[],[],null]", r#"[[""],[],null]"#,
+        r#"[["keyword"],null,null]"#, r#"[["keyword"],[]]"#,
+        r#"[["keyword"],[],null,null]"#, r#"[["keyword"],[],null] {}"#,
+        r#"[["keyword"],[],{"data":[0,0,1,1,0]}]"#,
+        r#"[["keyword"],[],{"data":[0,0,4,0,0]}]"#,
+        r#"[["keyword"],[],{"data":[0,0,3,0]}]"#,
+        r#"[["keyword"],[],{"data":[],"data":[]}]"#,
+    ] {
+        let spans: Option<Vec<Span>> = try parse_native(invalid, "let")
+        assert spans.is_none()
+    }
+}

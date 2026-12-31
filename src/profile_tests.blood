@@ -7,6 +7,11 @@ test "runtime profile must resolve relative to an installed binary" {
     assert installed_profile("") == ""
 }
 
+priv fn chosen_server(profile: str, native: bool) -> str needs { std.sys.Fs, std.sys.Env } {
+    let .Some(tool) = backend(profile) else { return "" }
+    if tool.native == native { tool.exe } else { "" }
+}
+
 test "the installed server takes precedence, including a broken installation" {
     provide { std.sys.Host } {
         let temp = std.r#test.TempDir.with_prefix("biro-lookup")?
@@ -19,14 +24,21 @@ test "the installed server takes precedence, including a broken installation" {
         provide { std.sys.Env.Test } {
             std.sys.Env.Test.set("PATH", root)
             std.sys.Fs.symlink("/bin/sh", fallback)?
-            assert (server_path(profile).unwrap_or("")) == fallback
-            assert server_path("kakehashi.toml").is_none()
+            assert chosen_server(profile, false) == fallback
+            assert backend("kakehashi.toml").is_none()
             std.sys.Fs.create_dir(bin)?
             std.sys.Fs.symlink("/bin/sh", private)?
-            assert (server_path(profile).unwrap_or("")) == private
+            assert chosen_server(profile, false) == private
+            let native = std.path.join(bin, "biro-tokens")
+            std.sys.Fs.symlink("/bin/sh", native)?
+            assert chosen_server(profile, true) == native
+            std.sys.Fs.remove(native)?
+            std.sys.Fs.symlink(std.path.join(root, "missing"), native)?
+            assert backend(profile).is_none()
+            std.sys.Fs.remove(native)?
             std.sys.Fs.remove(private)?
             std.sys.Fs.symlink(std.path.join(root, "missing"), private)?
-            assert server_path(profile).is_none()
+            assert backend(profile).is_none()
         }
     }
 }

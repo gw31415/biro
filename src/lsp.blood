@@ -174,6 +174,7 @@ priv struct Session {
     deadline: u64
     input: std.bytes.Bytes
     offset: u64 = 0
+    traffic_limit: u64 = MAX_TRAFFIC
     traffic: u64 = 0
     received: u64 = 0
 }
@@ -227,13 +228,13 @@ priv fn Session.receive(mut s: Session, interval: u64) -> bool needs { std.sys.C
     }
     s.received += n
     s.traffic += n
-    if s.traffic > MAX_TRAFFIC { fail InvalidRpc {} }
+    if s.traffic > s.traffic_limit { fail InvalidRpc {} }
     n != 0
 }
 
 priv fn Session.write(mut s: Session, bytes: [u8]) needs { std.sys.Clock, std.sys.Signals } fails { InvalidRpc } {
     s.traffic += bytes.len()
-    if s.traffic > MAX_TRAFFIC { fail InvalidRpc {} }
+    if s.traffic > s.traffic_limit { fail InvalidRpc {} }
     let at: u64 = 0
     let blocked: u64 = 0
     while at < bytes.len() {
@@ -408,9 +409,48 @@ priv fn Session.stop(mut s: Session, uri: str) needs { std.sys.Process, std.sys.
     }
 }
 
-priv fn run_server(exe: str, profile: str, cwd: str, doc: Document, interrupt: Interrupt) -> Option<Vec<Span>> needs { std.sys.Process, std.sys.Clock, std.sys.Signals } {
-    let cmd = std.sys.command(exe)
-    cmd.args = ["--config-file", profile.clone()]
+// A native helper reads a single raw document, then writes exactly one
+// [tokenTypes, tokenModifiers, semanticTokens] value and exits.
+priv fn parse_native(body: [u8], text: str) -> Vec<Span> fails { std.json.Bad, InvalidRpc } {
+    let p = std.json.Pull.with_surrogates(body, .Reject)
+    p.enter_array()?
+    if p.next_elem_kind()?.is_none() { fail InvalidRpc {} }
+    let types = legend_names(std.json.Cursor.new(p.read_raw()?), 65536)?
+    if types.is_empty() || p.next_elem_kind()?.is_none() { fail InvalidRpc {} }
+    let mods = legend_names(std.json.Cursor.new(p.read_raw()?), 32)?
+    if p.next_elem_kind()?.is_none() { fail InvalidRpc {} }
+    let data = read_tokens(mut p)?
+    if p.next_elem_kind()?.is_some() || !p.at_end() { fail InvalidRpc {} }
+    let .Some(spans) = decode_spans(text, data, types, mods) else { fail InvalidRpc {} }
+    spans
+}
+
+priv fn Session.native_tokens(mut s: Session, text: str) -> Vec<Span>
+    needs { std.sys.Process, std.sys.Clock, std.sys.Signals } fails { InvalidRpc } {
+    // write can drain stdout under backpressure, so bound traffic before writing.
+    s.traffic_limit = text.len() + MAX_BODY
+    s.write(text)?
+    s.child.close_stdin()
+    while s.receive(20_000_000)? {}
+    loop {
+        let limit = std.num.min(s.remaining()?, 20_000_000)
+        if (s.child.wait_within(limit) ?? fail InvalidRpc {}) is .Some(status) {
+            if status is .Code { code: 0 } { break }
+            fail InvalidRpc {}
+        }
+    }
+    let spans = parse_native(s.input, text) ?? fail InvalidRpc {}
+    let _ = s.remaining()?
+    spans
+}
+
+priv fn run_server(tool: Backend, profile: str, cwd: str, doc: Document, interrupt: Interrupt) -> Option<Vec<Span>> needs { std.sys.Process, std.sys.Clock, std.sys.Signals } {
+    let cmd = std.sys.command(tool.exe)
+    cmd.args = if tool.native {
+        [profile.clone(), doc.language.to_owned(), doc.name.to_owned()]
+    } else {
+        ["--config-file", profile.clone()]
+    }
     cmd.cwd = cwd.clone()
     cmd.timeout_ns = 3_100_000_000
     let options = std.sys.SpawnOptions.piped()
@@ -418,6 +458,15 @@ priv fn run_server(exe: str, profile: str, cwd: str, doc: Document, interrupt: I
     let deadline = std.sys.Clock.now() + 3_000_000_000
     let child = std.sys.spawn_io(cmd, options) ?? return .None
     let s = Session { interrupt, child: move child, deadline: deadline, input: std.bytes.Bytes.new() }
+    if tool.native {
+        let spans: Option<Vec<Span>> = try s.native_tokens(doc.text)
+        if spans.is_none() {
+            s.child.abort()
+            return .None
+        }
+        let _ = s.child.wait() ?? return .None
+        return spans
+    }
     let root = "file://"
     std.enc.push_percent(mut root, cwd, .Path)
     let uri = document_uri(root, doc.name)
@@ -437,10 +486,10 @@ pub fn highlight(name: str, language: str, text: str, interrupt: Interrupt) -> O
         if !path.starts_with("/") { return .None }
     }
     let profile = profile_path()
-    let .Some(exe) = server_path(profile) else { return .None }
+    let .Some(tool) = backend(profile) else { return .None }
     let temp = std.r#test.TempDir.with_prefix("biro") ?? return .None
     let doc = Document { name, language, text }
-    let result = run_server(exe, profile, temp.path(), doc, interrupt)
+    let result = run_server(tool, profile, temp.path(), doc, interrupt)
     temp.close_quiet()
     result
 }

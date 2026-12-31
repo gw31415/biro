@@ -106,7 +106,7 @@ class CLI(unittest.TestCase):
         self.assertEqual(self.cli(COLOR, "--language", "rust"), HIGHLIGHTED)
         self.assertIn("lang rust\n", self.log.read_text())
 
-    def test_private_server(self):
+    def private_install(self):
         prefix = self.root / "local install"
         executable = prefix / "bin/biro"
         executable.parent.mkdir(parents=True)
@@ -116,6 +116,10 @@ class CLI(unittest.TestCase):
         private.parent.mkdir(parents=True)
         shutil.copy2(BIN.parents[1] / "share/biro/kakehashi.toml", share)
         shutil.copy2(self.fake, private)
+        return executable, private
+
+    def test_private_server(self):
+        executable, private = self.private_install()
         self.fake.write_text("#!/bin/sh\necho path-used >> \"$FAKE_LOG\"\nexit 3\n")
         self.assertEqual(self.cli(COLOR, binary=executable), HIGHLIGHTED)
         self.assertNotIn("path-used", self.log.read_text())
@@ -127,6 +131,50 @@ class CLI(unittest.TestCase):
         self.fake.chmod(0o700)
         private.unlink()
         self.assertEqual(self.cli(COLOR, binary=executable), HIGHLIGHTED)
+
+    def test_private_native(self):
+        executable, server = self.private_install()
+        helper = server.with_name("biro-tokens")
+        helper.write_text(f"#!{sys.executable}\n" + r'''
+import os, sys, time
+from pathlib import Path
+mode = os.environ["FAKE_MODE"]
+assert sys.argv[1:] == [str(Path(__file__).resolve().parents[1] / "kakehashi.toml"),
+                        "rust", "input #%.rs"]
+assert sys.stdin.buffer.read() == "let 🍣\r\n".encode()
+with open(os.environ["FAKE_LOG"], "a") as log:
+    print("pid", os.getpid(), file=log)
+    print("cwd", Path.cwd(), file=log)
+    print("native", mode, file=log)
+print("peer stderr", file=sys.stderr)
+print('[["keyword"],[],{"data":[0,0,3,0,0]}]', flush=True)
+if mode == "nonzero":
+    sys.exit(1)
+if mode == "extra":
+    print("null")
+if mode == "oversize":
+    print(" " * (8 << 20))
+if mode == "linger":
+    os.close(1)
+    time.sleep(12)
+''')
+        helper.chmod(0o700)
+        source = self.root / "input #%.rs"
+        raw = "let 🍣\r\n".encode()
+        source.write_bytes(raw)
+        args = (COLOR, "-l", "rust", str(source))
+        for mode in ("ok", "nonzero", "extra", "oversize", "linger"):
+            with self.subTest(mode=mode):
+                self.log.write_text("")
+                out = self.cli(*args, mode=mode, binary=executable, err=mode != "ok")
+                self.assertEqual(out, KEYWORD + raw[3:] if mode == "ok" else raw)
+                self.assertIn("native " + mode, self.log.read_text())
+                self.assertNotIn("initialize", self.log.read_text())
+                self.assert_clean()
+        self.log.unlink()
+        helper.chmod(0o600)
+        self.assertEqual(self.cli(*args, binary=executable, err=True), raw)
+        self.assertFalse(self.log.exists())
 
     def test_bytes(self):
         noisy = random.Random(42).randbytes(200000)
