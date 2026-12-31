@@ -25,7 +25,7 @@ biro -h | --help
 
 ## Linux 同梱版
 
-`biro-linux-x86_64.tar.gz` には kakehashi 1.1.0 とbiro の Diff 用クエリ、Diff および 8 言語のパーサ・クエリを収録した。x86-64-v3、glibc 2.39 以降、libgcc_s.so.1 が必要。展開したディレクトリの構成を保って使う。
+`biro-linux-x86_64.tar.gz` には kakehashi 1.1.0 と biro の Diff 用クエリ、Diff および 8 言語のパーサ・クエリを収録した。x86-64-v3、glibc 2.39 以降、libgcc_s.so.1 が必要。展開したディレクトリの構成を保って使う。
 
 ```sh
 tar -xzf biro-linux-x86_64.tar.gz
@@ -52,6 +52,8 @@ END
 ```
 
 Blood の x86-64 既定ターゲットは x86-64-v3。古い CPU 向けには `BLOOD_CPU=generic make -B` で再ビルドする。開発中は `build/bin/biro` から直接実行できる。`bin/biro` と `share/biro/` は同じプレフィックスに置く。
+
+ほかの用途で別バージョンを使う場合、1.1.0 の実行ファイルを `<prefix>/share/biro/libexec/kakehashi` に置くと、biro だけがその版を使う。配置していない場合は PATH から探す。配置した実行ファイルが壊れている場合は無色表示に戻る。
 
 必要な言語だけ kakehashi で事前に導入する。表示時の自動取得は無効。標準のデータ領域か、絶対パスの `KAKEHASHI_DATA_DIR` を使う。biro 専用のユーザー設定は不要。信頼できる実行ファイルとパーサを使用する。
 
@@ -82,4 +84,4 @@ make bench
 
 試験には Python 3.12 の標準ライブラリを使用。`make test` は偽サーバー、`make integration` と `make bench` は実際の kakehashi を使う。fish の試験には fish と GNU diff が必要。
 
-[設計](DESIGN.md) · [言語解決の調査](research/auto-language/README.md) · [レビュー](REVIEW.md) · [実測と制約](verification/RESULTS.md)
+[設計](DESIGN.md) · [言語解決の調査](research/auto-language/README.md) · [レビュー](REVIEW.md) · [実測と制約](verification/RESULTS.md) · [初回コストと直接リンクの比較](research/latency/README.md)

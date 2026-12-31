@@ -6,3 +6,27 @@ test "runtime profile must resolve relative to an installed binary" {
     assert installed_profile("/tmp/biro") == ""
     assert installed_profile("") == ""
 }
+
+test "the installed server takes precedence, including a broken installation" {
+    provide { std.sys.Host } {
+        let temp = std.r#test.TempDir.with_prefix("biro-lookup")?
+        defer temp.close_quiet()
+        let root = temp.path()
+        let profile = std.path.join(root, "kakehashi.toml")
+        let bin = std.path.join(root, "libexec")
+        let private = std.path.join(bin, "kakehashi")
+        let fallback = std.path.join(root, "kakehashi")
+        provide { std.sys.Env.Test } {
+            std.sys.Env.Test.set("PATH", root)
+            std.sys.Fs.symlink("/bin/sh", fallback)?
+            assert (server_path(profile).unwrap_or("")) == fallback
+            assert server_path("kakehashi.toml").is_none()
+            std.sys.Fs.create_dir(bin)?
+            std.sys.Fs.symlink("/bin/sh", private)?
+            assert (server_path(profile).unwrap_or("")) == private
+            std.sys.Fs.remove(private)?
+            std.sys.Fs.symlink(std.path.join(root, "missing"), private)?
+            assert server_path(profile).is_none()
+        }
+    }
+}

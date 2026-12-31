@@ -19,3 +19,16 @@ pub fn profile_path() -> str needs { std.sys.Process, std.sys.Fs } {
     }
     if profile.is_empty() { "" } else { path }
 }
+
+// Only a missing entry opts into PATH. lstat also sees dangling links, so a
+// broken private installation never silently selects a different server.
+priv fn server_path(profile: str) -> Option<str> needs { std.sys.Fs, std.sys.Env } {
+    if !profile.starts_with("/") { return .None }
+    let dir = std.path.parent_in(std.path.host_flavor(), profile) ?? return .None
+    let bundled = std.path.join(dir, "libexec/kakehashi")
+    let _ = std.sys.Fs.lstat(bundled) catch {
+        std.sys.IoError { kind: std.sys.IoKind.NotFound, .. } => return std.sys.which("kakehashi", .BinaryOnly),
+        std.sys.IoError { .. } => return .None,
+    }
+    std.sys.which(bundled, .BinaryOnly)
+}

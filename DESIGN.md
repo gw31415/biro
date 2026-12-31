@@ -77,7 +77,7 @@ stdin / FILE → Input → Document ──────────────�
 
 基準は [kakehashi v1.1.0](https://github.com/atusy/kakehashi/tree/v1.1.0)。[解析用 Rust モジュール](https://github.com/atusy/kakehashi/blob/v1.1.0/src/lib.rs) は非公開なので標準入出力の LSP を使う。パーサ、クエリ、言語推定、埋め込みとトークン抽出の管理を kakehashi に任せる。
 
-1. 解析対象が確定してから、信頼する PATH の絶対パス要素で実行ファイルを解決する。1 回の呼び出しで子は最大 1 個。シェルを介さず `kakehashi --config-file <配布プロファイルの絶対パス>` を実行する。
+1. 解析対象が確定してから、配布したプロファイルと同じディレクトリの下にある `libexec/kakehashi` を優先し、存在しない場合だけ信頼する PATH の絶対パス要素で実行ファイルを解決する。1 回の呼び出しで子は最大 1 個。シェルを介さず `kakehashi --config-file <配布プロファイルの絶対パス>` を実行する。
 2. [runtime/](runtime/) を一式で `<prefix>/share/biro/` に配置し、起動した `<prefix>/bin/biro` の実体パスから位置を確定する。[kakehashi.toml](runtime/kakehashi.toml) は kakehashi 標準形式の配布資産。通常のユーザー・作業場所の設定を自動で読み込ませず、外部言語サーバーを設定しない。`searchPaths` はプロファイルのディレクトリと kakehashi のデータ領域。標準の `KAKEHASHI_DATA_DIR` を指定する場合は絶対パスを使う。
 3. 子の cwd と root URI は専用の空の一時ディレクトリ（0700）。文書は保存せず、仮想 `file:` URI に末尾名を単一の要素としてパーセント符号化する。無効な名前は `stdin` に置き換える。ファイル名は言語判定のヒントに限る。
 4. プロファイルと初期化オプションの両方で `languages._.autoInstall=false`。パーサの導入は表示前の別操作とする。配布プロファイルの欠落・読み込み不能、相対データ領域、一時領域の作成失敗では解析しない。実行ファイル、ネイティブパーサ、配布資産、環境は信頼する。プロセス分離によるサンドボックスは想定しない。

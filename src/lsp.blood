@@ -436,9 +436,8 @@ pub fn highlight(name: str, language: str, text: str, interrupt: Interrupt) -> O
         let path = dir.to_str() ?? return .None
         if !path.starts_with("/") { return .None }
     }
-    let .Some(exe) = std.sys.which("kakehashi", .BinaryOnly) else { return .None }
     let profile = profile_path()
-    if !profile.starts_with("/") { return .None }
+    let .Some(exe) = server_path(profile) else { return .None }
     let temp = std.r#test.TempDir.with_prefix("biro") ?? return .None
     let doc = Document { name, language, text }
     let result = run_server(exe, profile, temp.path(), doc, interrupt)

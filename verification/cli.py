@@ -5,6 +5,7 @@ import pty
 import random
 import re
 import signal
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -104,6 +105,28 @@ class CLI(unittest.TestCase):
         self.assertIn("done\n", log)
         self.assertEqual(self.cli(COLOR, "--language", "rust"), HIGHLIGHTED)
         self.assertIn("lang rust\n", self.log.read_text())
+
+    def test_private_server(self):
+        prefix = self.root / "local install"
+        executable = prefix / "bin/biro"
+        executable.parent.mkdir(parents=True)
+        shutil.copy2(BIN, executable)
+        share = prefix / "share/biro"
+        private = share / "libexec/kakehashi"
+        private.parent.mkdir(parents=True)
+        shutil.copy2(BIN.parents[1] / "share/biro/kakehashi.toml", share)
+        shutil.copy2(self.fake, private)
+        self.fake.write_text("#!/bin/sh\necho path-used >> \"$FAKE_LOG\"\nexit 3\n")
+        self.assertEqual(self.cli(COLOR, binary=executable), HIGHLIGHTED)
+        self.assertNotIn("path-used", self.log.read_text())
+        self.log.unlink()
+        private.chmod(0o600)
+        self.assertEqual(self.cli(COLOR, binary=executable, err=True), SAMPLE)
+        self.assertFalse(self.log.exists())
+        shutil.copy2(private, self.fake)
+        self.fake.chmod(0o700)
+        private.unlink()
+        self.assertEqual(self.cli(COLOR, binary=executable), HIGHLIGHTED)
 
     def test_bytes(self):
         noisy = random.Random(42).randbytes(200000)
