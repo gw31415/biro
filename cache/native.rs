@@ -234,6 +234,15 @@ fn decode(text: &str, tokens: &[SemanticToken], palette: &Palette) -> Result<Vec
     Ok(spans)
 }
 
+fn stdout_is_pipe() -> bool {
+    let mut stat = std::mem::MaybeUninit::<libc::stat>::uninit();
+    // SAFETY: fstat initializes the supplied storage on success.
+    unsafe {
+        libc::fstat(libc::STDOUT_FILENO, stat.as_mut_ptr()) == 0
+            && stat.assume_init().st_mode & libc::S_IFMT == libc::S_IFIFO
+    }
+}
+
 fn plan(
     lang: &str,
     name: &str,
@@ -283,6 +292,7 @@ fn plan(
     };
     view::diff(
         text,
+        stdout_is_pipe(),
         palette.signs,
         &host,
         |key, name, fragment| {
@@ -302,6 +312,7 @@ fn plan(
 }
 
 /// Sorted, disjoint (source start, byte length, style) triples.
+/// Zero-length records carry pipe layout events in the style word.
 /// Returns words written, zero for plain input, or -1 for a failed document.
 ///
 /// # Safety
@@ -345,7 +356,7 @@ pub unsafe extern "C" fn biro_tokens(
             return Err(());
         }
         let records = plan(lang, name, source, mode, &cancel)?;
-        if cancel.is_cancelled() || records.len() > MAX_INPUT {
+        if cancel.is_cancelled() || records.len() > source.len() + view::event_limit(source) {
             return Err(());
         }
         if records.is_empty() {

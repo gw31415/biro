@@ -1,4 +1,11 @@
-// Return only styled source ranges. Blood emits the gaps verbatim.
+// Blood emits source gaps verbatim and translates zero-length pipe events.
+const PTX: u32 = 1 << 30;
+const CVT: u32 = 1 << 31;
+
+pub fn event_limit(source: &str) -> usize {
+    source.len().min(65536)
+}
+
 #[path = "pair.rs"]
 mod pair;
 #[path = "patch.rs"]
@@ -38,6 +45,9 @@ struct Line {
     end: usize,
     kind: Kind,
     eof: bool,
+    column_start: bool,
+    column_end: bool,
+    gap: u8,
     syntax: Vec<Span>,
     marks: Vec<Span>,
 }
@@ -201,12 +211,13 @@ fn style_at(spans: &mut &[Span], pos: usize) -> u32 {
 
 pub fn diff(
     source: &str,
+    pipe: bool,
     signs: [u32; 2],
     mut host: &[Span],
     mut analyze: impl FnMut(usize, &str, &str) -> Result<Vec<Span>, ()>,
     expired: impl Fn() -> bool,
 ) -> Result<Vec<[u32; 3]>, ()> {
-    // Each stored projection and output record covers at least one
+    // Each stored projection and style record covers at least one
     // distinct source byte, so this limit also bounds both record counts.
     if source.len() > 1 << 20 {
         return Ok(vec![]);
@@ -239,7 +250,8 @@ pub fn diff(
             )?;
         }
     }
-    pair::runs(source, lines, &expired)?;
+    let events = if pipe { event_limit(source) } else { 0 };
+    pair::runs(source, lines, events, &expired)?;
     let mut out = Vec::new();
     // All three cursors move forward. A cluster takes its first scalar's
     // style, including when a combining mark follows a patch prefix.
@@ -252,6 +264,18 @@ pub fn diff(
             && host.first().is_none_or(|s| s.start >= line.stop)
         {
             continue;
+        }
+        if line.column_start {
+            out.try_reserve(1).map_err(|_| ())?;
+            out.push([
+                line.start as u32,
+                0,
+                PTX + if line.kind == Delete { 1 } else { 2 },
+            ]);
+        }
+        if line.gap > 0 {
+            out.try_reserve(1).map_err(|_| ())?;
+            out.push([line.start as u32, 0, CVT + u32::from(line.gap)]);
         }
         let mut syntax = line.syntax.as_slice();
         let mut marks = line.marks.as_slice();
@@ -270,6 +294,10 @@ pub fn diff(
             };
             emit(&mut out, pos, pos + cluster.len(), style)?;
         }
+        if line.column_end {
+            out.try_reserve(1).map_err(|_| ())?;
+            out.push([line.stop as u32, 0, PTX]);
+        }
     }
     if expired() {
         return Err(());
@@ -285,8 +313,50 @@ mod tests {
     const RED: u32 = 0x1000001;
     const GREEN: u32 = 0x1000002;
     fn annotations(s: &str) -> Vec<[u32; 3]> {
-        diff(s, [RED, GREEN], &[], |_, _, _| Ok(vec![]), || false).unwrap()
+        diff(s, false, [RED, GREEN], &[], |_, _, _| Ok(vec![]), || false).unwrap()
     }
+    fn piped(s: &str) -> Vec<[u32; 3]> {
+        diff(s, true, [RED, GREEN], &[], |_, _, _| Ok(vec![]), || false).unwrap()
+    }
+
+    #[test]
+    fn pipe_gaps_follow_traceback_even_without_underlines() {
+        let s = format!("{HEADER}@@ -1,4 +1,4 @@\n-x\n-foo\n-y\n-bar\n+foo\n+w\n+z\n+bar\r\n");
+        let (events, styles): (Vec<_>, Vec<_>) = piped(&s).into_iter().partition(|r| r[1] == 0);
+        let at = |row: &str| s.find(row).unwrap() as u32;
+        assert_eq!(styles, annotations(&s));
+        assert_eq!(
+            events,
+            [
+                [at("-x"), 0, PTX + 1],
+                [at("-bar"), 0, CVT + 2],
+                [at("+foo"), 0, PTX + 2],
+                [at("+foo"), 0, CVT + 1],
+                [at("+w"), 0, CVT + 1],
+                [at("\r"), 0, PTX],
+            ]
+        );
+        let mut patch = patch::parse(&s).unwrap().unwrap();
+        pair::runs(&s, &mut patch.lines, events.len() - 1, &|| false).unwrap();
+        assert!(
+            patch
+                .lines
+                .iter()
+                .all(|l| !l.column_start && !l.column_end && l.gap == 0)
+        );
+    }
+
+    #[test]
+    fn pipe_skips_unrelated_and_unbounded_runs() {
+        for body in [
+            "-x\n+y\n".to_string(),
+            format!("-{0}\n+{0}\n", "a".repeat(1025)),
+        ] {
+            let s = format!("{HEADER}@@ -1 +1 @@\n{body}");
+            assert_eq!(piped(&s), annotations(&s));
+        }
+    }
+
     fn check(s: &str, records: &[[u32; 3]]) {
         let mut prev = 0;
         for &[at, len, style] in records {
@@ -345,6 +415,7 @@ mod tests {
         ];
         let out = diff(
             &s,
+            false,
             [RED, GREEN],
             &host,
             |_, _, text| {
@@ -381,6 +452,7 @@ mod tests {
         for (old, new) in [(NOTE, ""), ("", NOTE), (NOTE, NOTE)] {
             let s = format!("{HEADER}@@ -1 +1 @@\n-let x = 1;\n{old}+let x = 2;\n{new}");
             let out = annotations(&s);
+            assert_eq!(piped(&s), out);
             check(&s, &out);
             let marked: Vec<_> = out
                 .iter()
@@ -411,7 +483,7 @@ mod tests {
         ] {
             let s = format!("{HEADER}{body}");
             assert!(
-                diff(&s, [0; 2], &[], |_, _, _| panic!("{body}"), || false)
+                diff(&s, false, [0; 2], &[], |_, _, _| panic!("{body}"), || false)
                     .unwrap()
                     .is_empty(),
                 "{body}"
@@ -435,6 +507,7 @@ mod tests {
         let mut seen = Vec::new();
         let out = diff(
             &s,
+            false,
             [RED, GREEN],
             &[],
             |key, name, text| {
@@ -464,6 +537,7 @@ mod tests {
         let s = format!("{HEADER}@@ -1,2 +1,2 @@\n context\n-let abcXéz\n+let abcYéz\n");
         let out = diff(
             &s,
+            false,
             [RED, GREEN],
             &[],
             |key, _, text| {
@@ -510,9 +584,9 @@ mod tests {
                 style: 0,
             },
         ] {
-            assert!(diff(&s, [0; 2], &[], |_, _, _| Ok(vec![span]), || false).is_err())
+            assert!(diff(&s, false, [0; 2], &[], |_, _, _| Ok(vec![span]), || false).is_err())
         }
-        assert!(diff(&s, [0; 2], &[], |_, _, _| unreachable!(), || true).is_err());
+        assert!(diff(&s, false, [0; 2], &[], |_, _, _| unreachable!(), || true).is_err());
         let s = format!("{HEADER}@@ -1,65 +1 @@\n{}+same2\n", "-same1\n".repeat(65));
         let out = annotations(&s);
         assert_eq!(out.len(), 66);
@@ -539,7 +613,17 @@ mod tests {
             }],
         ] {
             assert!(ordinary(&s, &bad).is_err());
-            assert!(diff(&s, [RED, GREEN], &bad, |_, _, _| unreachable!(), || false).is_err());
+            assert!(
+                diff(
+                    &s,
+                    false,
+                    [RED, GREEN],
+                    &bad,
+                    |_, _, _| unreachable!(),
+                    || false
+                )
+                .is_err()
+            );
         }
     }
 

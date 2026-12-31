@@ -3,7 +3,6 @@ import os
 from pathlib import Path
 import pty
 import random
-import re
 import select
 import signal
 import shutil
@@ -15,11 +14,11 @@ import tty
 import unittest
 
 import probe
+from controls import END, NEW, OLD, SGR, plain_diff
 
 HERE = Path(__file__).resolve().parent
 BIN = HERE.parent / "build/bin/biro"
 COLOR = "--color=always"
-SGR = re.compile(rb"\x1b\[[0-9;]+m")
 RESET = b"\x1b[0m"
 SAMPLE = b"let x = 1;\n"
 KEYWORD = b"\x1b[35mlet" + RESET
@@ -171,7 +170,7 @@ class CLI(Fixture):
         self.assertIn(b"\x1b[31m-" + RESET, out)
         self.assertIn(b"\x1b[32m+" + RESET, out)
         self.assertNotIn(KEYWORD, out)
-        plain = SGR.sub(b"", out)
+        plain = plain_diff(out)
         self.assertEqual(plain, patch)
         # A broken library would make a parser startup observable as a warning.
         (self.data / "parser").mkdir()
@@ -180,6 +179,64 @@ class CLI(Fixture):
         for env in (self.env, dict(self.env, KAKEHASHI_DATA_DIR=".")):
             self.assertEqual(self.cli("--color=never", data=patch, env=env), plain)
         self.assertFalse(any(self.cache.iterdir()))
+
+    def test_pipe_alignment(self):
+        # Compare every byte, including existing SGR, with regular-file output.
+        patch = (FILES + b"@@ -1,4 +1,3 @@\n-orphan\n-let red = 1;\n-let blue = 2;\n-tail\n"
+                 b"+let red = 3;\n+log();\n+let blue = 4;\n")
+        for newline in (b"\n", b"\r\n"):
+            data = patch.replace(b"\n", newline)
+            with tempfile.TemporaryFile() as target:
+                proc = subprocess.run([BIN, COLOR], input=data, stdout=target, stderr=subprocess.PIPE,
+                                      env=self.env, cwd=self.root, check=True, timeout=6)
+                self.assertEqual(proc.stderr, b"")
+                target.seek(0)
+                regular = target.read()
+            self.assertEqual(SGR.sub(b"", regular), data)
+            self.assertEqual(regular.count(b"\x1b[4m"), 4)
+            rows = regular.split(newline)
+            rows[3] = OLD + rows[3]
+            rows[5] = b"\x1b[1Y" + rows[5]
+            rows[7] = NEW + b"\x1b[1Y" + rows[7]
+            rows[9] += END
+            self.assertEqual(self.cli(COLOR, data=data), newline.join(rows))
+            for mode in ("auto", "never"):
+                self.assertEqual(self.cli("--color=" + mode, data=data), data)
+            master, slave = pty.openpty()
+            try:
+                tty.setraw(slave)
+                for mode in ("auto", "always"):
+                    proc = subprocess.run([BIN, "--color=" + mode], input=data, stdout=slave,
+                                          stderr=subprocess.PIPE, cwd=self.root, env=self.env,
+                                          timeout=6, check=True)
+                    self.assertEqual(proc.stderr, b"")
+                    output = bytearray()
+                    while len(output) < len(regular) or select.select([master], [], [], 0)[0]:
+                        self.assertTrue(select.select([master], [], [], 1)[0])
+                        output.extend(os.read(master, 4096))
+                    self.assertEqual(output, regular)
+            finally:
+                os.close(master)
+                os.close(slave)
+
+    def test_pipe_leading_gap_and_restart(self):
+        patch = (FILES + b"@@ -1,3 +1,15 @@\n-let x = 1;\n" + b"+log();\n" * 12 +
+                 b"+let x = 2;\n context\n-let y = 3;\n+let y = 4;\n")
+        out = self.cli(COLOR, data=patch)
+        self.assertEqual(plain_diff(out), patch)
+        self.assertEqual(SGR.sub(b"", out), patch.replace(b"-let x", OLD + b"\x1b[12Y-let x")
+                         .replace(b"-let y", OLD + b"-let y").replace(b"+log", NEW + b"+log", 1)
+                         .replace(b"+let y", NEW + b"+let y").replace(b"2;\n", b"2;" + END + b"\n")
+                         .replace(b"4;\n", b"4;" + END + b"\n"))
+
+    def test_no_pipe_alignment(self):
+        for patch in (PAIR + NOTE, PAIR.replace(b"+foo", NOTE + b"+foo"),
+                      HEADER + b"-abc\n+xyz\n", FILES + b"@@ -1 +0,0 @@\n-abc\n",
+                      FILES + b"@@ -0,0 +1 @@\n+xyz\n", PAIR.replace(b"foo", b"x"*1025)):
+            with self.subTest(patch=patch[:80]):
+                out = self.cli(COLOR, data=patch)
+                self.assertNotEqual(out, patch)
+                self.assertEqual(SGR.sub(b"", out), patch)
 
     def test_ranges(self):
         valid = [
@@ -194,7 +251,7 @@ class CLI(Fixture):
                 patch = FILES + body
                 out = self.cli(COLOR, "-l", "diff", data=patch)
                 self.assertNotEqual(out, patch)
-                self.assertEqual(SGR.sub(b"", out), patch)
+                self.assertEqual(plain_diff(out), patch)
 
     def test_reject_whole_patch(self):
         change = b"@@ -1 +1 @@\n-a\n+b\n"
@@ -274,12 +331,13 @@ class CLI(Fixture):
         for n in (64, 65):
             patch = FILES + f"@@ -1,{n} +1,{n} @@\n".encode() + b"-x = 1\n" * n + b"+x = 2\n" * n
             out = self.cli(COLOR, data=patch)
-            self.assertEqual(SGR.sub(b"", out), patch)
+            self.assertEqual(plain_diff(out), patch)
+            self.assertEqual(out.count(OLD), int(n == 64))
             self.assertEqual(out.count(b"\x1b[4m"), n * 2 if n == 64 else 0)
         patch = FILES + b"".join(f"@@ -{i} +{i} @@\n-x = 1\n+x = 2\n".encode()
                                  for i in range(1, 1025))
         out = self.cli(COLOR, "-l", "diff", data=patch)
-        self.assertEqual(SGR.sub(b"", out), patch)
+        self.assertEqual(plain_diff(out), patch)
         self.assertEqual(out.count(b"\x1b[32m+" + RESET), 1024)
         over = patch + b"@@ -1025 +1025 @@\n-x = 1\n+x = 2\n"
         self.assertEqual(self.cli(COLOR, "-l", "diff", data=over), over)
@@ -435,13 +493,27 @@ class Real(Fixture):
                 if proc.poll() is None:
                     proc.kill()
 
+    def test_pipe_rust_diff(self):
+        patch = (b"diff --git a/src/lib.rs b/src/lib.rs\n--- a/src/lib.rs\n+++ b/src/lib.rs\n"
+                 b"@@ -1,4 +1,5 @@\n fn main() {\n-    let red = 1;\n-    let blue = 2;\n"
+                 b"+    let red = 3;\n+    log();\n+    let blue = 4;\n }\n")
+        out = self.cli(COLOR, data=patch)
+        self.assertEqual(plain_diff(out), patch)
+        self.assertEqual(out.splitlines(keepends=True)[5:10], [
+            OLD + b"\x1b[31m-" + RESET + b"    " + KEYWORD + b" red = \x1b[4;36m1" + RESET + b";\n",
+            b"\x1b[1Y\x1b[31m-" + RESET + b"    " + KEYWORD + b" blue = \x1b[4;36m2" + RESET + b";\n",
+            NEW + b"\x1b[32m+" + RESET + b"    " + KEYWORD + b" red = \x1b[4;36m3" + RESET + b";\n",
+            b"\x1b[32m+" + RESET + b"    \x1b[34mlog" + RESET + b"();\n",
+            b"\x1b[32m+" + RESET + b"    " + KEYWORD + b" blue = \x1b[4;36m4" + RESET + b";" + END + b"\n",
+        ])
+
     def test_mixed_languages(self):
         colors = {"keyword": "35", "type.defaultLibrary": "1;34",
                   "function.defaultLibrary": "34", "function": "34"}
         patch = "".join(f"--- {name}\n+++ {name}\n@@ -1 +1 @@\n-{line}\n+{line}\n"
                         for name, line, *_ in probe.LANGUAGES).encode()
         out = self.cli(COLOR, data=patch)
-        self.assertEqual(SGR.sub(b"", out), patch)
+        self.assertEqual(plain_diff(out), patch)
         lines = out.splitlines()
         for i, (name, _, kind, word) in enumerate(probe.LANGUAGES):
             with self.subTest(path=name):
@@ -457,7 +529,7 @@ class Real(Fixture):
                 patch = patch[:-1].ljust(size - 1) + b"\n"
                 self.assertEqual(len(patch), size)
                 out = self.cli(COLOR, "-l", "diff", data=patch)
-                self.assertEqual(SGR.sub(b"", out), patch)
+                self.assertEqual(plain_diff(out), patch)
                 self.assertEqual(out.count(KEYWORD), count)
 
     def test_nested_diff_blocks(self):
@@ -465,7 +537,7 @@ class Real(Fixture):
                  "diff -u a.zzz b.zzz\n" + probe.PATCH.replace(".rs", ".zzz") +
                  "diff -u a.rs b.rs\n" + probe.PATCH).encode()
         out = self.cli(COLOR, "-l", "diff", data=patch)
-        self.assertEqual(SGR.sub(b"", out), patch)
+        self.assertEqual(plain_diff(out), patch)
         lines = out.splitlines()
         self.assertIn(KEYWORD, lines[4])
         self.assertIn(b"\x1b[35mdef" + RESET, lines[5])
@@ -483,7 +555,7 @@ class Real(Fixture):
             for sign, header in [(b"-", b"@@ -1,3 +1 @@"), (b"+", b"@@ -1 +1,3 @@")]:
                 patch = files + b"\n".join([header, sign + delimiter, b" " + body, sign + end, b""])
                 out = self.cli(COLOR, "-l", "diff", data=patch)
-                self.assertEqual(SGR.sub(b"", out), patch)
+                self.assertEqual(plain_diff(out), patch)
                 block = style + body + RESET
                 self.assertIn(keyword if sign == b"-" else block, out.splitlines()[4])
         comment = self.cli(COLOR, data=probe.COMMENT.encode())
@@ -499,7 +571,7 @@ class Real(Fixture):
         out = self.cli(COLOR, "-l", "diff", data=patch)
         self.assertIn(KEYWORD, out)
         self.assertIn(b"\x1b[35mdef" + RESET, out)
-        self.assertEqual(SGR.sub(b"", out), patch)
+        self.assertEqual(plain_diff(out), patch)
         invalid = patch.replace(b'a/old file.rs"', b'a/old file.rs')
         out = self.cli(COLOR, "-l", "diff", data=invalid)
         self.assertNotIn(KEYWORD, out)
@@ -523,7 +595,7 @@ class Real(Fixture):
             expected = escaped(raw)
             self.assertEqual(self.cli("--color=never", data=raw), expected)
             out = self.cli(COLOR, "-l", "diff", data=raw)
-            self.assertEqual(SGR.sub(b"", out), expected)
+            self.assertEqual(plain_diff(out), expected)
             self.assertEqual(out.count(b"\r\n"), raw.count(b"\r\n"))
             if raw == patch:
                 self.assertEqual(out.count(KEYWORD), 2)
@@ -541,7 +613,7 @@ class Real(Fixture):
         patch = HEADER + ('-let s = "🍣"; let e\u0301x = 1;\n'
                           '+let s = "🍣"; let e\u0300x = 2;\n').encode()
         out = self.cli(COLOR, data=patch)
-        self.assertEqual(SGR.sub(b"", out), patch)
+        self.assertEqual(plain_diff(out), patch)
         self.assertEqual(out.count(KEYWORD), 4)
         for accent in ("\u0301", "\u0300"):
             self.assertIn(b"\x1b[4me" + accent.encode() + RESET + b"x", out)
@@ -551,7 +623,7 @@ class Real(Fixture):
         out = self.cli(COLOR, data=patch)
         for emoji in ("👩‍🔧", "👩‍🎨"):
             self.assertIn(b"\x1b[4;33m" + emoji.encode() + RESET, out)
-        self.assertEqual(SGR.sub(b"", out), patch)
+        self.assertEqual(plain_diff(out), patch)
 
     def test_theme(self):
         config = Path(self.env["XDG_CONFIG_HOME"]) / "tree-sitter/config.json"
@@ -561,7 +633,7 @@ class Real(Fixture):
         config.chmod(0o600)
         patch = probe.PATCH.encode()
         out = self.cli(COLOR, data=patch)
-        self.assertEqual(SGR.sub(b"", out), patch)
+        self.assertEqual(plain_diff(out), patch)
         self.assertTrue(out.startswith(FILES))
         for token in (b"\x1b[38;5;99m-", b"\x1b[1;3;38;2;255;0;153m+",
                       b"\x1b[4;36mlet", b"\x1b[4;36m1", b"\x1b[4;36m2"):
@@ -588,7 +660,7 @@ class Real(Fixture):
         self.assertEqual(out.count(KEYWORD), 2)
         self.assertEqual(out.count(b"\x1b[32m+" + RESET), 2)
         self.assertNotIn(b"\x1b[35mdef", out)
-        self.assertEqual(SGR.sub(b"", out), probe.MIXED.encode())
+        self.assertEqual(plain_diff(out), probe.MIXED.encode())
         # A later parser failure must discard the earlier complete result.
         for suffix in ("so", "dylib"):
             (data / "parser" / f"python.{suffix}").write_bytes(b"invalid")
@@ -608,7 +680,7 @@ class Real(Fixture):
             (probe.PATCH.replace(".rs", ".zzz"), ["-l", "diff"], [b"\x1b[32m+" + RESET + b"    let"]),
         ]:
             out = self.cli(COLOR, *args, data=text.encode())
-            self.assertEqual(SGR.sub(b"", out), text.encode())
+            self.assertEqual((plain_diff(out) if text.startswith("--- ") else SGR.sub(b"", out)), text.encode())
             for token in needles:
                 self.assertIn(token, out)
 

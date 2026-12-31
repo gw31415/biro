@@ -6,8 +6,9 @@ import subprocess
 import sys
 import tempfile
 
+from controls import SGR, plain_diff
+
 BIN = Path(__file__).resolve().parents[1] / "build/bin/biro"
-SGR = re.compile(rb"\x1b\[[0-9;]+m")
 KEYWORD = rb"\x1b\[[0-9;]*35[0-9;]*mdef\x1b\[0m"
 RUST = b'let s = "def example(): return 45";\n'
 PROJECTED = b"--- a.rs\n+++ b.rs\n@@ -0,0 +1 @@\n+" + RUST
@@ -87,7 +88,7 @@ def check(home, data):
         result = subprocess.run([BIN, "--color=always", *args], cwd=home,
                                 input=source, env=env, capture_output=True, timeout=6, check=True)
         out = result.stdout
-        assert result.stderr == diagnostic and SGR.sub(b"", out) == source, result
+        assert result.stderr == diagnostic and (SGR.sub(b"", out) if source == RUST else plain_diff(out)) == source, result
         assert bool(re.search(KEYWORD, out)) == injected, out
         return out
 

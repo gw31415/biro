@@ -42,3 +42,44 @@ test "reject incomplete triples, overlaps, reordered ranges, split scalars or CR
     ]
     for words in cases { assert output_size("🚀\r\n", words).is_none() }
 }
+
+test "PTX then CVT then style, closing after reset before CRLF or at EOF" {
+    let text = "-a\n-b\n+c\r\n-\n+"
+    let words: Vec<u32> = [
+        0,0,PTX+1, 0,0,CVT+1, 0,2,0x01000001, 3,0,CVT+10,
+        6,0,PTX+2, 6,0,CVT+64, 6,2,0x01000002, 8,0,PTX,
+        10,0,PTX+1, 12,0,PTX+2, 13,0,PTX,
+    ]
+    let expected = "\x1b[1\\\x1b[1Y\x1b[31m-a\x1b[0m\n\x1b[10Y-b\n\x1b[2\\\x1b[64Y\x1b[32m+c\x1b[0m\x1b[0\\\r\n\x1b[1\\-\n\x1b[2\\+\x1b[0\\"
+    assert (output_size(text, words) ?? 0) == expected.len()
+    let out = std.bytes.Bytes.new()
+    render(text, words, mut out)
+    assert (out.to_str() ?? "") == expected
+}
+
+test "reject malformed control tags, positions, arguments and transitions" {
+    let l = PTX + 1
+    let r = PTX + 2
+    let t = CVT + 1
+    let cases: Vec<Vec<u32>> = [
+        [0,0,l], [0,0,l,3,0,r], [0,0,r,5,0,PTX], [0,0,l,2,0,PTX],
+        [0,0,l,0,0,r,2,0,PTX], [0,0,l,3,0,l,3,0,r,5,0,PTX],
+        [1,0,l,3,0,r,5,0,PTX], [0,0,l,4,0,r,5,0,PTX],
+        [0,0,l,3,0,r,3,0,PTX], [0,0,l,3,0,r,4,0,PTX],
+        [0,0,l,3,0,r,6,0,PTX], [0,0,l,3,0,r,7,0,PTX],
+        [0,0,t,0,0,l,3,0,r,5,0,PTX], [0,0,l,3,0,t,3,0,r,5,0,PTX],
+        [0,0,l,0,0,t,0,0,t,3,0,r,5,0,PTX], [0,0,l,1,0,t,3,0,r,5,0,PTX],
+        [0,0,l,0,0,CVT,3,0,r,5,0,PTX], [0,0,l,0,0,CVT+65,3,0,r,5,0,PTX],
+        [0,0,l,0,0,PTX+3,3,0,r,5,0,PTX], [0,0,l,0,0,0xC0000001,3,0,r,5,0,PTX],
+    ]
+    for words in cases { assert output_size("-a\n+b\r\n", words).is_none() }
+}
+
+test "control capacity supplements the one style per byte bound" {
+    let words: Vec<u32> = [0,0,PTX+1, 0,1,0x01000001, 1,1,0x01000001,
+        2,0,PTX+2, 2,1,0x01000002, 3,0,PTX]
+    assert output_size("-\n+", words).is_some()
+    let excess: Vec<u32> = [0,0,PTX+1, 0,0,CVT+1, 2,0,PTX+2, 3,0,PTX]
+    assert output_size("-\n+", excess).is_none()
+    assert event_limit(65537) == 65536
+}

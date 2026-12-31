@@ -172,7 +172,13 @@ fn compare(
     Ok(100 - distance * 100 / count + common * 100 / bytes)
 }
 
-fn align(source: &str, old: &mut [Line], new: &mut [Line], budget: &mut usize) -> Result<(), ()> {
+fn align(
+    source: &str,
+    old: &mut [Line],
+    new: &mut [Line],
+    budget: &mut usize,
+    events: &mut usize,
+) -> Result<(), ()> {
     let (m, n) = (old.len(), new.len());
     if m == 0 || n == 0 || m.max(n) > MAX_ROWS {
         return Ok(());
@@ -212,9 +218,14 @@ fn align(source: &str, old: &mut [Line], new: &mut [Line], budget: &mut usize) -
         }
     }
     let (mut i, mut j) = (m, n);
-    while i > 0 && j > 0 {
+    let layout = *events >= 3 && !old[m - 1].eof && !new[n - 1].eof;
+    let mut matched = false;
+    // Trace all the way to the origin. Each skip leaves a hole before
+    // the next physical row on the opposite side. Trailing holes need no CVT.
+    while i + j > 0 {
         let k = i * (n + 1) + j;
         if paired[k] {
+            matched = true;
             i -= 1;
             j -= 1;
             old[i]
@@ -230,16 +241,40 @@ fn align(source: &str, old: &mut [Line], new: &mut [Line], budget: &mut usize) -
                 &words[m + j],
                 Some((&mut old[i].marks, &mut new[j].marks)),
             )?;
-        } else if dp[k - 1] >= dp[k - n - 1] {
-            j -= 1
+        } else if i == 0 || (j > 0 && dp[k - 1] >= dp[k - n - 1]) {
+            j -= 1;
+            if layout && i < m {
+                old[i].gap += 1;
+            }
         } else {
-            i -= 1
+            i -= 1;
+            if layout && j < n {
+                new[j].gap += 1;
+            }
+        }
+    }
+    if layout {
+        let needed = 3 + old.iter().chain(new.iter()).filter(|r| r.gap > 0).count();
+        if matched && needed <= *events {
+            *events -= needed;
+            old[0].column_start = true;
+            new[0].column_start = true;
+            new[n - 1].column_end = true;
+        } else {
+            for row in old.iter_mut().chain(new) {
+                row.gap = 0;
+            }
         }
     }
     Ok(())
 }
 
-pub(super) fn runs(source: &str, rows: &mut [Line], expired: &impl Fn() -> bool) -> Result<(), ()> {
+pub(super) fn runs(
+    source: &str,
+    rows: &mut [Line],
+    mut events: usize,
+    expired: &impl Fn() -> bool,
+) -> Result<(), ()> {
     let mut work = WORK;
     let mut i = 0;
     while i < rows.len() && work > 0 {
@@ -268,6 +303,7 @@ pub(super) fn runs(source: &str, rows: &mut [Line], expired: &impl Fn() -> bool)
             &mut before[first..end],
             &mut after[..i - added],
             &mut work,
+            &mut events,
         )?;
     }
     Ok(())

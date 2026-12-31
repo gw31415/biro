@@ -7,12 +7,19 @@ extern service Kakehashi {
 
 priv const OUTPUT_LIMIT: u64 = 16777216
 
+priv const PTX: u32 = 0x40000000
+priv const CVT: u32 = 0x80000000
+
+priv fn event_limit(bytes: u64) -> u64 {
+    if bytes < 65536 { bytes } else { 65536 }
+}
+
 priv fn mode(options: Options) -> u64 {
     if options.explicit { 1 } else { 0 }
 }
 
 priv fn valid_style(style: u32) -> bool {
-    if style >= 0x40000000 { return false }
+    if style >= PTX { return false }
     let kind = (style >> 24) & 3
     let value = style & 0xFFFFFF
     kind == 2 || (kind == 1 && value < 256) || (kind == 0 && value == 0)
@@ -56,7 +63,12 @@ priv fn boundary(text: [u8], at: u64) -> bool {
 // Only clean input reaches this point. Validate every annotation before
 // emitting anything. The source, including unstyled gaps, is copied once.
 priv fn output_size(text: [u8], words: [u32]) -> Option<u64> {
-    if words.len() % 3 != 0 || words.len() / 3 > text.len() { return .None }
+    let remaining = event_limit(text.len())
+    if text.len() > OUTPUT_LIMIT || words.len() % 3 != 0 ||
+        words.len() / 3 > text.len() + remaining { return .None }
+    let column: u32 = 0
+    let column_start = text.len()
+    let last_tab = text.len()
     let total = text.len()
     let cursor: u64 = 0
     let i: u64 = 0
@@ -64,14 +76,39 @@ priv fn output_size(text: [u8], words: [u32]) -> Option<u64> {
         let start = words[i].to_u64()
         let end = start + words[i + 1].to_u64()
         let style = words[i + 2]
-        if start < cursor || end <= start || end > text.len() ||
-            !boundary(text, start) || !boundary(text, end) ||
-            style == 0 || !valid_style(style) { return .None }
-        total += sgr_size(style) + 4
+        if start < cursor || end > text.len() || !boundary(text, start) { return .None }
+        if start != end {
+            if !boundary(text, end) || style == 0 || !valid_style(style) { return .None }
+            total += sgr_size(style) + 4
+        } else {
+            if remaining == 0 { return .None }
+            remaining -= 1
+            if style == PTX {
+                // Close after the final byte of the right line, before CRLF/LF or at EOF.
+                if column != 2 || start == 0 || text[start - 1] == 10 ||
+                    (start < text.len() && text[start] != 13 && text[start] != 10) { return .None }
+                column = 0
+                total += 4
+            } else {
+                if start == text.len() || (start > 0 && text[start - 1] != 10) ||
+                    text[start] == 13 || text[start] == 10 { return .None }
+                if style == PTX + 1 || style == PTX + 2 {
+                    if style != PTX + column + 1 || column_start == start || last_tab == start { return .None }
+                    column_start = start
+                    column += 1
+                    total += 4
+                } else if style > CVT && style <= CVT + 64 {
+                    if column == 0 || last_tab == start { return .None }
+                    last_tab = start
+                    total += 3 + digits(style - CVT)
+                } else { return .None }
+            }
+        }
         if total > OUTPUT_LIMIT { return .None }
         cursor = end
         i += 3
     }
+    if column != 0 { return .None }
     .Some(total)
 }
 
@@ -101,9 +138,20 @@ priv fn render(text: [u8], words: [u32], mut out: std.bytes.Bytes) {
         let start = words[i].to_u64()
         let end = start + words[i + 1].to_u64()
         if cursor < start { out.push_bytes(text[cursor..start]) }
-        sgr(words[i + 2], mut out)
-        out.push_bytes(text[start..end])
-        out.push_str("\x1b[0m")
+        let style = words[i + 2]
+        if start != end {
+            sgr(style, mut out)
+            out.push_bytes(text[start..end])
+            out.push_str("\x1b[0m")
+        } else if style < CVT {
+            out.push_str("\x1b[")
+            out.push_u64((style - PTX).to_u64())
+            out.push_byte(92)
+        } else {
+            out.push_str("\x1b[")
+            out.push_u64((style - CVT).to_u64())
+            out.push_byte(89)
+        }
         cursor = end
         i += 3
     }
@@ -112,8 +160,8 @@ priv fn render(text: [u8], words: [u32], mut out: std.bytes.Bytes) {
 
 priv fn prepare(options: Options, text: [u8], mut out: std.bytes.Bytes) -> bool
     needs { Kakehashi } {
-    // At most one nonempty annotation per source byte.
-    let words: Vec<u32> = Vec.filled(3 * text.len(), 0)
+    // One style per source byte plus bounded zero-width controls.
+    let words: Vec<u32> = Vec.filled(3 * (text.len() + event_limit(text.len())), 0)
     let count = Kakehashi.tokens(options.language, name_hint(options.file), text, mut words, mode(options))
     if count == 0 { return true }
     if count < 0 || count.to_u64() > words.len() { return false }

@@ -12,6 +12,7 @@ import subprocess
 import sys
 import tempfile
 
+from controls import SGR, plain_diff
 from probe import MIXED
 
 CANARY = "biro_private_document_37ac91"
@@ -76,7 +77,7 @@ def run(root, cached):
                               input=text.encode(), cwd=root, env=env,
                               capture_output=True, check=True, timeout=6)
         assert not proc.stderr, proc.stderr[:200]
-        assert re.sub(rb"\x1b\[[0-9;]+m", b"", proc.stdout) == text.encode()
+        assert (plain_diff(proc.stdout) if language == "diff" else SGR.sub(b"", proc.stdout)) == text.encode()
         return proc.stdout
 
     cache = isolate("serial")

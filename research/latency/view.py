@@ -19,7 +19,8 @@ import sys
 import tempfile
 from time import perf_counter_ns
 
-from ffi import CASES, SGR, digest, records
+from ffi import CASES, digest, records
+from controls import plain_diff
 
 MIB = 1 << 20
 
@@ -122,7 +123,7 @@ def measure(args, case, state, mode, rng, writer, root):
                     subprocess.run(cmd, input=source, capture_output=True, check=True, env=env, timeout=20)
                     primed[name] = records(home)
                 out, rss[name] = peak(args.time, cmd, source, env)
-                if ((SGR.sub(b"", out) if markers else out) != data or
+                if ((plain_diff(out) if markers else out) != data or
                         any(token not in out for token in markers)):
                     raise RuntimeError((label, state, name, out[:200]))
                 expected[name] = out

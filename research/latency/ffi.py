@@ -20,9 +20,9 @@ import tempfile
 from time import perf_counter_ns
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "verification"))
+from controls import plain_diff
 from probe import PATCH
 
-SGR = re.compile(rb"\x1b\[[0-9;]+m")
 LET = b"\x1b[35mlet\x1b[0m"
 DIFF = [LET, b"\x1b[31m-", b"\x1b[32m+"]
 CASES = [
@@ -87,7 +87,7 @@ def measure(binaries, case, state, n, rng):
                 pair[variant] = (perf_counter_ns() - start) / 1e6
                 if expected is None:
                     expected = p.stdout
-                if (p.stderr or p.stdout != expected or SGR.sub(b"", p.stdout) != data or
+                if (p.stderr or p.stdout != expected or plain_diff(p.stdout) != data or
                         any(token not in p.stdout for token in markers) or
                         (not markers and p.stdout != data)):
                     raise RuntimeError((label, state, variant, i, p.stderr[:200], p.stdout[:100]))
