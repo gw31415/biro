@@ -20,13 +20,13 @@ pub(crate) fn parse_with_deadline(
     deadline: std::time::Instant,
 ) -> Option<Tree> {
     let tree = crate::cancel::CancelToken::with_document(|cancel| {
-        upstream::parse_with_deadline_cancellable(
-            parser,
-            text,
-            old_tree,
-            deadline.min(cancel.deadline),
-            Some(cancel),
-        )
+        let deadline = deadline.min(cancel.deadline);
+        if old_tree.is_none()
+            && let Some(result) = crate::lookahead::parse(parser, text, deadline, cancel)
+        {
+            return result;
+        }
+        upstream::parse_with_deadline_cancellable(parser, text, old_tree, deadline, Some(cancel))
     });
     // The walker otherwise treats native failures like missing guests.
     if tree.is_none() {

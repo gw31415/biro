@@ -203,7 +203,9 @@ mod upstream {
             if preferences::failed() {
                 return None;
             }
-            self.core.resolve_injection_language(identifier, content)
+            let resolved = self.core.resolve_injection_language(identifier, content);
+            crate::lookahead::resolved(identifier, resolved.as_ref().map(|r| r.0.as_str()));
+            resolved
         }
     }
 }

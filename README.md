@@ -61,7 +61,7 @@ make install PREFIX="$HOME/.local"
 export PATH="$HOME/.local/bin:$PATH"
 ```
 
-導入するのは `bin/biro` だけ。開発時は `build/bin/biro` を直接使える。kakehashi 1.1.0 の言語判定、パーサとクエリの管理、埋め込み言語の再帰探索を上流のソースのまま静的に組み込む。表示時に外部コマンドや常駐サーバーは不要。
+導入するのは `bin/biro` だけ。開発時は `build/bin/biro` を直接使える。kakehashi 1.1.0 のソースを変更せず、言語判定、パーサとクエリの管理、埋め込み言語の再帰探索を静的に組み込む。クエリの結合にはメモリ上の検査済みデータを渡す。複数の CPU が使えるときは、多数の短い埋め込みを[並行して解析する](DESIGN.md#本体の着色と埋め込み探索)。表示時に外部コマンドや常駐サーバーは不要。
 
 ### コードの着色
 
@@ -73,7 +73,7 @@ kakehashi language install python
 printf 'fn main() { let n = 42; }\n' | biro --color=always -l rust
 ```
 
-標準のデータ領域を使うか、導入時と表示時に同じ絶対パスを `KAKEHASHI_DATA_DIR` に指定する。表示時の自動取得は無効。クエリの静的解析結果だけを `$XDG_CACHE_HOME/biro/queries-v1` に保存する。既定の親ディレクトリは Linux で `~/.cache`、macOS で `~/Library/Caches`。キャッシュを使えない場合は再計算する。
+標準のデータ領域を使うか、導入時と表示時に同じ絶対パスを `KAKEHASHI_DATA_DIR` に指定する。表示時の自動取得は無効。クエリの静的解析結果だけを `$XDG_CACHE_HOME/biro/queries-v1` に保存する。既定の親ディレクトリは Linux で `~/.cache`、macOS で `~/Library/Caches`。キャッシュを使えない場合や[静的解析の実装](DESIGN.md#クエリの永続キャッシュ)が変わった後の初回は再計算する。
 
 ### Markdown を読む
 

@@ -174,25 +174,36 @@ def run(root, cached):
     # A regex may expand far beyond its source. The capture quantifiers
     # occupy a matrix of pattern_count * capture_count even for tiny queries.
     padding = ";" + "a" * 46000 + "\n"
+    invalid = "(missing_node_a) @unused\n"
+    partial = '"let" @comment\n' + invalid
     cases = [
         ("reuse", None),
         ("edit", None),
         ("regex", '((identifier) @comment (#match? @comment "nomatch"))\n'),
         ("patterns", "(identifier) @unused\n" * 513),
         ("matrix", "".join(f"(identifier) @c{i}\n" for i in range(190))),
+        ("partial", partial),
+        ("partial-edit", partial),
+        ("all-invalid", partial),
+        ("partial-regex", '((identifier) @comment (#match? @comment "nomatch"))\n' + invalid),
+        # The source fits alone. The skipped text pushes it past 64 KiB.
+        ("diagnostic-size", '"let" @comment\n(missing_node) @' + "x" * 36000 + "\n"),
         ("saturated", '"let" @comment\n' + padding),
     ]
     for case, replacement in cases:
         if replacement:
-            before = snapshot(cache)
+            cache = isolate(case)
             query.write_text(replacement)
             first = render(private)
-            new_keys = snapshot(cache).keys() - before.keys()
-            assert new_keys, case
+            new_keys = set(snapshot(cache))
+            if replacement == partial or case == "diagnostic-size":
+                assert first == RUST.replace("let", "\x1b[2mlet\x1b[0m").encode(), case
         python_line = b"\x1b[35mdef\x1b[0m test(): pass\n"
         cmd = [private, "--color=always", source, other, "-", source]
         expected = (first, python_line)
         expected_tail = RUST.replace("let", "\x1b[35mlet\x1b[0m").encode() if case == "edit" else first
+        if case == "all-invalid":
+            expected_tail = RUST.encode()
         python_keys = set()
         if case == "saturated":
             # Two Python queries fit together, but adding Rust exceeds
@@ -219,17 +230,30 @@ def run(root, cached):
                 else:
                     for key in new_keys | python_keys:
                         (cache / key).unlink()
+                if case == "partial":
+                    # Identical content from a new file still matches.
+                    alternate = root / "alternate.scm"
+                    alternate.write_text(partial)
+                    query.unlink()
+                    query.symlink_to(alternate)
+                elif case == "partial-edit":
+                    query.write_text(partial.replace("node_a", "node_b"))
+                elif case == "all-invalid":
+                    query.write_text(invalid)
                 tail, err = proc.communicate(input=b"", timeout=6)
             finally:
                 if proc.poll() is None:
                     proc.kill()
-        assert proc.returncode == 0 and not err, err
+        expected_err = b"biro: highlighting unavailable\n" if case == "all-invalid" else b""
+        assert proc.returncode == 0 and err == expected_err, (case, proc.returncode, err)
         assert tail == expected_tail, case
         for key in python_keys:
             assert (cache / key).exists() == (case == "saturated"), (case, key)
-        if case != "edit":
+        if case == "partial":
+            query.unlink()
+        if case not in ("edit", "all-invalid"):
             for key in new_keys:
-                assert (cache / key).exists() == (case not in ("reuse", "saturated")), case
+                assert (cache / key).exists() == (case not in ("reuse", "partial", "saturated")), case
 
     env["KAKEHASHI_DATA_DIR"] = str(data_dir)
 

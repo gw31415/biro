@@ -49,6 +49,22 @@ def replace(path, old, new):
     path.write_text(data.replace(old, new))
 
 
+def backport_recovery(parser):
+    # Only these pinned hunks. Keep error recovery's symbol order while
+    # avoiding one linear scan of a small state for every terminal.
+    source = parser.read_bytes()
+    if hashlib.sha256(source).hexdigest() != "450cb5196ffb74ffd8ba16fcb770b995f000348ac054542afb9f547bd86ab611":
+        raise RuntimeError("unexpected Tree-sitter parser.c")
+    for hunk in (HERE/"recovery.patch").read_bytes().split(b"\n@@ ")[1:]:
+        lines = hunk.splitlines()[1:]
+        old = b"\n".join(line[1:] for line in lines if not line.startswith(b"+"))
+        new = b"\n".join(line[1:] for line in lines if not line.startswith(b"-"))
+        source = source.replace(old + b"\n", new + b"\n", 1)
+    if hashlib.sha256(source).hexdigest() != "de58ec70809090d59fd7ecb2159337e96fd456b9cf215601a57c2a4e9291236e":
+        raise RuntimeError("unexpected Tree-sitter recovery backport")
+    parser.write_bytes(source)
+
+
 def prefilter_states(query):
     # Both AnalysisSubgraph initializers zero all unspecified fields. Populate
     # the filter after predecessor expansion, before any pattern walks. A clear
@@ -68,6 +84,38 @@ def prefilter_states(query):
               (UINT64_C(1) << (successor.state & 63)))) continue;
 """ + search)
 
+    # Only the parent and non-rooted pattern loops consume the subgraphs.
+    # Leave predicate analysis and cleanup in place even when both are empty.
+    scan = "  for (TSStateId state = 1; state < (uint16_t)self->language->state_count; state++) {"
+    replace(query, scan, scan + "\n"
+            "    if (!parent_step_indices.size && !non_rooted_pattern_start_steps.size) break;")
+
+    # Within one state these terminal actions never read the input symbol.
+    # Reductions already record just the first node per state, and shifts
+    # suppress duplicate predecessors. Nonterminals still need their aliases.
+    actions = """    while (ts_lookahead_iterator__next(&lookahead_iterator)) {
+      if (lookahead_iterator.action_count) {"""
+    replace(query, actions, "    const TSParseAction *prev = NULL;\n" + actions + """
+        if (prev == lookahead_iterator.actions) continue;
+        prev = lookahead_iterator.actions;""")
+
+    # In language.h small-state symbols in one group share the same actions.
+    # Only skip rejected non-shifts. The next iterator call pre-increments
+    # data before checking group_end, so leave it on the last group member.
+    shift = """          if (action->type == TSParseActionTypeShift) {
+            if (!action->shift.extra) {
+              successor.state = action->shift.state;
+              successor.child_index++;
+            }
+          } else {
+"""
+    reject = """            continue;
+          }
+        } else if (lookahead_iterator.next_state != 0) {"""
+    replace(query, shift + reject, shift +
+            "            if (lookahead_iterator.is_small_state) lookahead_iterator.data = lookahead_iterator.group_end - 1;\n"
+            + reject)
+
 
 def assemble(source):
     # Preserve the upstream module layout (including private submodules).
@@ -80,7 +128,7 @@ def assemble(source):
             folder = source
         elif path.stem in ("coordinator", "heuristic", "loader", "query_loader"):
             folder = language
-        elif path.stem in ("content", "discovery"):
+        elif path.stem in ("content", "discovery", "ranges"):
             folder = language / "injection"
         else:
             folder = src
@@ -147,6 +195,7 @@ def prepare(stage):
         tar.extractall(stage, filter="data")
     (stage / CRATE).rename(tree)
     assemble(source)
+    backport_recovery(tree/"src/parser.c")
     # A short regex can expand into a large automaton. Check actual compiled
     # text predicates, including negated and any-match variants.
     replace(tree/"binding_rust/lib.rs", "impl Query {", """impl Query {

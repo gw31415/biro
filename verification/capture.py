@@ -88,9 +88,30 @@ def check(home, data):
         # A whole-program capture must still skip the excluded quote prefix.
         js = overlay("javascript", "((program) @keyword (#set! priority 500))\n")
         out = render("markdown", md)
-        assert sgr(b"2;35", b"const x=42;") + b"\n" + sgr(b"2;33", b"> ") + sgr(
-            b"2;35", b"alert(x)") in out, out
+        line = b"\n" + sgr(b"2;33", b"> ") + sgr(b"2;35", b"alert(x)")
+        assert sgr(b"2;35", b"const x=42;") + line in out, out
+
+        # Keep quote prefixes outside the guest capture across batches, including
+        # siblings with many holes or a single oversized span and a final empty fence.
+        blocks = []
+        for i in range(550):
+            value = str(i).encode() if i != 300 else b"1" * 33000
+            block = out.replace(b"42", value)
+            if i % 16 == 0:
+                block = block.replace(line, line * 10)
+            blocks.append(block + b"\n")
+        opening, _, _, closing = out.splitlines(keepends=True)
+        blocks.append(opening + closing)
+        expected = b"".join(blocks)
+        assert render("markdown", SGR.sub(b"", expected)) == expected
         js.unlink()
+
+        script = b"<script>const x=1234;</script>\n\n"
+        painted = render("markdown", script)
+        assert sgr(b"35", b"const") in painted and sgr(b"36", b"1234") in painted, painted
+        values = [str(i).encode() for i in range(550)]
+        assert render("markdown", b"".join(script.replace(b"1234", v) for v in values)) == b"".join(
+            painted.replace(b"1234", v) for v in values)
 
     if installed("diff"):
         header = b"--- a.rs\n+++ b.rs\n@@ -0,0 +1 @@\n"
@@ -167,6 +188,47 @@ def check(home, data):
 
     overlay("rust", "((source_file (let_declaration)+ @keyword) (#trim! @keyword))\n")
     render("rust", b"let x=0;\n" * 3100, failed=True)
+
+    # The combined Python token spans two Rust identifiers. Its gap contains
+    # independent injections at identical positions but with different syntax per file.
+    overlay("rust", "(identifier) @string")
+    overlay("python", "(identifier) @number (integer) @function (true) @keyword")
+    overlay("rust", '''
+        ((identifier) @injection.content (#set! injection.combined) (#set! injection.language "python"))
+        ((string_content) @injection.content (#set! injection.include-children)
+            (#set! injection.language "python"))
+        ((block_comment) @injection.content (#offset! @injection.content 0 2 0 -2)
+            (#set! injection.include-children) (#set! injection.language "python"))
+    ''', "injections")
+    files = [home / "a.rs", home / "b.rs"]
+    expected = []
+    for phase, path in enumerate(files):
+        rows = [sgr(b"35", b"Tr") + b";\n"]
+        for i in range(550):
+            number = f"{i:010}".encode()
+            token = sgr(b"34", b"1" + number) if (i + phase) % 2 else sgr(b"36", b"x" + number)
+            rows.append(b'"' + token + b'";\n')
+            if i % 100 == 0:
+                rows.append(b"/*" + sgr(b"36", b"gap") + b"*/\n")
+        rows.append(sgr(b"35", b"ue") + b";\n")
+        expected.append(b"".join(rows))
+        path.write_bytes(SGR.sub(b"", expected[-1]))
+    p = subprocess.run([BIN, "--color=always", "-l", "rust", *files], cwd=home, env=env,
+                       capture_output=True, check=True, timeout=6)
+    assert not p.stderr, p.stderr
+    assert p.stdout == b"".join(expected)
+
+    # An unterminated triple quote must not affect the next Python scanner.
+    overlay("python", "(function_definition name: (identifier) @function) (return_statement) @keyword")
+    broken = b'"\ndef broken():\n    return \'\'\'unfinished\n";\n'
+    valid = b'"\ndef ready():\n    if True:\n        return 123\n";\n'
+    bad_out = render("rust", broken)
+    good_out = render("rust", valid)
+    assert sgr(b"34", b"ready") in good_out and sgr(b"35", b"return 123") in good_out, good_out
+    batch = (broken + valid) * 100 + broken
+    marker = valid.replace(b"ready", b"final_marker")
+    assert render("rust", batch + marker) == (
+        (bad_out + good_out) * 100 + bad_out + good_out.replace(b"ready", b"final_marker"))
 
 
 if __name__ == "__main__":

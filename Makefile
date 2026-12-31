@@ -8,7 +8,7 @@ BIN := build/bin/biro
 .PHONY: all check test integration bench install
 all: $(BIN)
 
-$(LIB): cache/build.py $(wildcard cache/*.rs cache/*.h)
+$(LIB): cache/build.py cache/recovery.patch $(wildcard cache/*.rs cache/*.h)
 	$(PYTHON) -B cache/build.py
 
 $(BIN): $(LIB) package.blood $(wildcard src/*.blood)

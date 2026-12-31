@@ -1,7 +1,8 @@
-// The upstream merge engine opens files by name. Give it only private copies
-// of inputs already checked on their open descriptors. Leave its common
-// single-file case in memory.
 mod upstream {
+    // include! resolves the pinned loader's use std::fs here alone. Keep
+    // its merge logic intact without reopening paths after descriptor checks.
+    use super::query_inputs as std;
+
     include!("../../upstream/src/language/query_loader.rs");
 
     pub(super) fn candidates<'a>(
@@ -28,10 +29,8 @@ use super::query_modeline::parse_modeline;
 use crate::error::{LspError, LspResult};
 use crate::preferences;
 use path_clean::PathClean;
-use std::collections::HashSet;
-use std::fs;
+use std::collections::{HashMap, HashSet};
 use std::io::{self, ErrorKind};
-use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 pub(crate) use upstream::{
     ParseFailure, QueryLoadError, SkippedPattern, format_search_paths, is_single_path_component,
@@ -105,6 +104,10 @@ impl QueryLoader {
         if !is_single_path_component(name) || !is_single_path_component(file) {
             return Err(QueryLoadError::RefusedLanguage(name.into()));
         }
+        let Some(scope) = query_inputs::Scope::enter() else {
+            preferences::fail();
+            return Err(LspError::query("Recursive query load".to_owned()).into());
+        };
         let mut inputs = Inputs::default();
         let result = inputs
             .collect(paths, name, file, 0)
@@ -115,7 +118,10 @@ impl QueryLoader {
                     file_count: 1,
                 }),
                 None if inputs.bases.is_empty() => Err(QueryLoadError::NotFound),
-                None => Core::resolve_query(&inputs.bases, name, file),
+                None => {
+                    scope.merge(inputs.snapshot);
+                    Core::resolve_query(&inputs.bases, name, file)
+                }
             });
         if matches!(result, Err(QueryLoadError::Other(_))) {
             preferences::fail();
@@ -128,27 +134,81 @@ impl QueryLoader {
 // parser's pairwise deduplication before it allocates any parent names.
 #[derive(Default)]
 struct Inputs {
-    directory: Option<tempfile::TempDir>,
+    snapshot: Snapshot,
     bases: Vec<PathBuf>,
     seen: HashSet<String>,
     candidates: usize,
 }
 
-// The merge engine reopens by name. An untrusted TMPDIR owner could
-// substitute a symlink even if the snapshot itself is mode 0700.
-fn snapshot_dir() -> io::Result<tempfile::TempDir> {
-    let base = if cfg!(target_os = "macos") {
-        "/private/tmp"
-    } else {
-        "/tmp"
-    };
-    let meta = fs::symlink_metadata(base)?;
-    if !meta.is_dir() || meta.uid() != 0 || meta.mode() & libc::S_ISVTX as u32 == 0 {
-        return Err(ErrorKind::PermissionDenied.into());
+type Snapshot = HashMap<PathBuf, Option<String>>;
+
+mod query_inputs {
+    pub(super) use std::{collections, fmt, io, path};
+
+    use super::Snapshot;
+    use std::cell::RefCell;
+
+    enum Phase {
+        Idle,
+        Collect,
+        Merge(Snapshot),
     }
-    tempfile::Builder::new()
-        .permissions(fs::Permissions::from_mode(0o700))
-        .tempdir_in(base)
+
+    thread_local! {
+        static PHASE: RefCell<Phase> = const { RefCell::new(Phase::Idle) };
+    }
+
+    pub(super) struct Scope(());
+
+    impl Scope {
+        pub(super) fn enter() -> Option<Self> {
+            PHASE.with_borrow_mut(|phase| {
+                if !matches!(phase, Phase::Idle) {
+                    return None;
+                }
+                *phase = Phase::Collect;
+                Some(Self(()))
+            })
+        }
+
+        pub(super) fn merge(&self, snapshot: Snapshot) {
+            PHASE.set(Phase::Merge(snapshot));
+        }
+    }
+
+    impl Drop for Scope {
+        fn drop(&mut self) {
+            PHASE.set(Phase::Idle);
+        }
+    }
+
+    pub(super) mod fs {
+        use super::{PHASE, Phase};
+        use std::io::{self, ErrorKind};
+        use std::path::Path;
+
+        pub fn symlink_metadata(path: &Path) -> io::Result<()> {
+            PHASE.with_borrow(|phase| match phase {
+                Phase::Collect => std::fs::symlink_metadata(path).map(drop),
+                Phase::Merge(files) if files.contains_key(path) => Ok(()),
+                _ => Err(ErrorKind::NotFound.into()),
+            })
+        }
+
+        // The pinned resolver deduplicates paths and shared ancestors.
+        // Keep presence stable while transferring each checked string once.
+        pub fn read_to_string(path: &Path) -> io::Result<String> {
+            PHASE.with_borrow_mut(|phase| {
+                let Phase::Merge(files) = phase else {
+                    return Err(ErrorKind::PermissionDenied.into());
+                };
+                files
+                    .get_mut(path)
+                    .and_then(Option::take)
+                    .ok_or_else(|| ErrorKind::NotFound.into())
+            })
+        }
+    }
 }
 
 // Bound only possible list operands before upstream allocates parent names.
@@ -205,15 +265,10 @@ impl Inputs {
                 return Ok(Some(content));
             }
             if index == self.bases.len() {
-                let directory = match &mut self.directory {
-                    Some(dir) => dir,
-                    slot @ None => slot.insert(snapshot_dir()?),
-                };
-                self.bases.push(directory.path().join(index.to_string()));
+                self.bases.push(PathBuf::from(index.to_string()));
             }
             let dest = upstream::destination(&self.bases[index], name, file);
-            fs::create_dir_all(dest.parent().unwrap())?;
-            fs::write(dest, text)?;
+            self.snapshot.insert(dest, Some(text));
         }
         for parent in parents {
             self.collect(paths, &parent, file, depth + 1)?;

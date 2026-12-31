@@ -43,6 +43,7 @@ mod error;
 mod filter;
 mod install;
 mod language;
+mod lookahead;
 mod palette;
 mod preferences;
 mod settings;
@@ -116,7 +117,8 @@ fn content_hint(text: &str) -> Option<&'static str> {
 
 // Only the CLI thread passes this memo from one document to the next.
 // Kakehashi stores weak references keyed by the grammar and complete query
-// text. Retain only fully compiled queries so partial loads are diagnosed anew.
+// text. It replays skipped-pattern diagnostics on hits, using the current
+// load's query label and multi-file status.
 // Files are still resolved, read and charged against each document's limits.
 #[derive(Default)]
 struct Queries {
@@ -129,6 +131,21 @@ thread_local! {
 }
 
 impl Queries {
+    fn retained_bytes(
+        source: &String,
+        skipped: &Vec<language::query_loader::SkippedPattern>,
+    ) -> usize {
+        let storage = skipped
+            .capacity()
+            .saturating_mul(size_of::<language::query_loader::SkippedPattern>());
+        let mut bytes = source.capacity().saturating_add(storage);
+        for pattern in skipped {
+            bytes = bytes.saturating_add(pattern.text.capacity());
+            bytes = bytes.saturating_add(pattern.error.capacity());
+        }
+        bytes
+    }
+
     fn save(mut self) {
         const MAX_QUERIES: usize = 24;
         let Ok(mut index) = self.index.lock() else {
@@ -138,7 +155,7 @@ impl Queries {
         // quantifier per pattern/capture pair, and a small regex can expand
         // into a large automaton.
         index.retain(|(_, source), (query, skipped)| {
-            if source.capacity() > 64 * 1024 || !skipped.is_empty() {
+            if Self::retained_bytes(source, skipped) > 64 * 1024 {
                 return false;
             }
             query.upgrade().is_some_and(|q| {
@@ -153,12 +170,12 @@ impl Queries {
         // queries still held by this document's coordinator.
         for _ in 0..2 {
             let mut live = Vec::with_capacity(index.len().min(MAX_QUERIES));
-            let (mut bytes, mut patterns, mut cells) = (0, 0, 0);
-            index.retain(|(_, source), (query, _)| {
+            let (mut bytes, mut patterns, mut cells) = (0usize, 0, 0);
+            index.retain(|(_, source), (query, skipped)| {
                 let Some(q) = query.upgrade() else {
                     return false;
                 };
-                bytes += source.capacity();
+                bytes = bytes.saturating_add(Self::retained_bytes(source, skipped));
                 patterns += q.pattern_count();
                 cells += q.pattern_count() * q.capture_names().len();
                 if live.len() < MAX_QUERIES {

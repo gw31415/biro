@@ -108,12 +108,19 @@ impl Captures {
         cancel: &CancelToken,
     ) -> Result<Vec<Span>> {
         let mut paints = Vec::new();
-        let pipeline = !outer_diff
+        const MAX_LANES: usize = 4;
+        let eligible = !outer_diff
             && !self.worker_attempted
             && text.len() >= 8192
             && tree.root_node().end_position().row >= 64
             && languages.injection_query(id).is_some();
-        self.worker_attempted |= pipeline;
+        self.worker_attempted |= eligible;
+        let lanes = if eligible {
+            std::thread::available_parallelism().map_or(1, |n| n.get().min(MAX_LANES))
+        } else {
+            1
+        };
+        let batch = (lanes > 1).then(|| crate::lookahead::begin(languages, tree, lanes));
         let walk =
             |skip_host: bool, visit: &mut dyn FnMut(Arc<Query>, &Tree, usize) -> Result<()>| {
                 kakehashi::walk(
@@ -140,8 +147,8 @@ impl Captures {
         // Overlap host matching with the walk's injection discovery. Return
         // the same collector before the first guest so budgets and ties keep
         // their serial order. Only the host needs a separate tree handle.
-        let started = pipeline
-            && std::thread::scope(|scope| {
+        let started = batch.as_ref().is_some_and(|guard| {
+            std::thread::scope(|scope| {
                 let Some(query) = languages.highlight_query(id) else {
                     return false;
                 };
@@ -155,11 +162,14 @@ impl Captures {
                 }) else {
                     return false;
                 };
+                guard.host_pending(true);
                 let mut pending = Some(worker);
                 let mut ready = None;
                 walk(true, &mut |query, layer, depth| {
                     if let Some(worker) = pending.take() {
-                        ready = Some(worker.join().map_err(|_| ())?);
+                        let joined = worker.join();
+                        guard.host_pending(false);
+                        ready = Some(joined.map_err(|_| ())?);
                     }
                     if cancel.is_cancelled() {
                         return Err(());
@@ -168,7 +178,8 @@ impl Captures {
                 });
                 // With no eligible guest the scope joins the worker itself.
                 true
-            });
+            })
+        });
         if !started {
             walk(outer_diff, &mut collect);
         }
