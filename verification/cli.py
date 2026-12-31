@@ -174,6 +174,7 @@ class CLI(Fixture):
         self.assertEqual(wide, HEADER + b"-foo = 1;".ljust(2047) + b"| +foo = 2;\n")
 
     def test_terminal_width(self):
+        from concurrent.futures import ThreadPoolExecutor
         import fcntl
         import struct
         import termios
@@ -184,15 +185,23 @@ class CLI(Fixture):
                                              (88, ["-W20"], 20), (19, ["-W40"], 40),
                                              (5000, [], 4096)]:
                 fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack("HHHH", 24, columns, 0, 0))
-                expected = self.cli("-y", f"-W{effective}", data=PAIR) if effective else PAIR
-                proc = subprocess.run([BIN, "--color=never", "-y", *args], input=PAIR,
-                                      stdout=slave, stderr=subprocess.PIPE, cwd=self.root,
-                                      env=self.env, timeout=6)
-                self.assertEqual((proc.returncode, proc.stderr), (0, b""))
+                # Exceed the PTY buffer even on hosts with larger queues.
+                data = PAIR * 16 if columns == 5000 else PAIR
+                expected = self.cli("-y", f"-W{effective}", data=data) if effective else data
                 actual = bytearray()
-                while len(actual) < len(expected):
-                    self.assertTrue(select.select([master], [], [], 1)[0])
-                    actual.extend(os.read(master, 4096))
+                # Drain the master while run() handles stdin, stderr and timeout cleanup.
+                with ThreadPoolExecutor(max_workers=1) as worker:
+                    deadline = time.monotonic() + 6
+                    child = worker.submit(subprocess.run, [BIN, "--color=never", "-y", *args],
+                                          input=data, stdout=slave, stderr=subprocess.PIPE,
+                                          cwd=self.root, env=self.env, timeout=6)
+                    while len(actual) < len(expected):
+                        remaining = deadline - time.monotonic()
+                        if remaining <= 0 or not select.select([master], [], [], remaining)[0]:
+                            break
+                        actual.extend(os.read(master, 4096))
+                    proc = child.result()
+                self.assertEqual((proc.returncode, proc.stderr), (0, b""))
                 self.assertEqual(actual, expected)
                 self.assertFalse(select.select([master], [], [], 0)[0])
         finally:
