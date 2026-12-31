@@ -16,7 +16,7 @@
 |---|---:|---:|---:|
 | インストール済み | 0 | 0 | 0 |
 | 上流 0.2.0 | 0 | 0 | 0 |
-| 旧版 5025056 同梱 | 16 | 10 | 10 |
+| 旧版 6d4cddd 同梱 | 16 | 10 | 10 |
 
 [公式の着色クエリ](https://github.com/tree-sitter-grammars/tree-sitter-diff/blob/v0.2.0/queries/highlights.scm)の `@diff.plus` と `@diff.minus` も旧版の変換設定を外すと対応する semantic token が出なかった。ヘッダーにも同じキャプチャが付く。行種別は検証済みの hunk から決め、キャプチャの有無や `operator.deprecated` から削除行を推測しない。専用の埋め込みクエリと増減用の変換設定は、[過去の実験用](research/auto-language/fixture/)にのみ残す。kakehashi の内部モジュールは非公開なので、既存の組み込み境界に依存箇所を集め、更新時に同じ入力で比較する。
 

@@ -2,7 +2,7 @@
 
 **推奨は、言語名への変換を kakehashi に一元化すること。** Diff のクエリは旧名と新名のどちらを使うかを選び、拡張子または末尾名を渡す。biro は言語の対応表を持たない。kakehashi 1.1.0 のまま、言語別の分岐を持たない [試作クエリ](injections.scm) で 8 言語の混在を確認した。
 
-以下は旧版の調査記録である。再現試験では `5025056` の [クエリ](fixture/queries/diff/injections.scm) と [設定](fixture/kakehashi.toml) を使う。現在の biro はこれらを読み込まない。
+以下は旧版の調査記録である。再現試験では `6d4cddd` の [クエリ](fixture/queries/diff/injections.scm) と [設定](fixture/kakehashi.toml) を使う。現在の biro はこれらを読み込まない。
 
 ## 1. 利用者に見せる振る舞い
 

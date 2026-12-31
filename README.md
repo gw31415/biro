@@ -108,3 +108,19 @@ diff -u old.rs new.rs | bview -l diff
 `idiff` は外部の `diff -u` を呼び、差分ありで 1 を返す。`bview` は端末でのみ、信頼する `PAGER` をシェルコマンドとして実行する。未設定なら利用可能な `less -R` を使い、空または `cat` なら直接表示する。
 
 [設計](DESIGN.md) · [テストと測定の手順](verification/RESULTS.md) · [レビュー](REVIEW.md)
+
+## Homebrew での導入
+
+Apple Silicon 搭載の Mac（macOS 15 以降）では、[Homebrew Tap](https://github.com/gw31415/homebrew-tap) から導入できます。
+
+```sh
+brew install gw31415/tap/biro
+```
+
+ソースコードの構文を着色するには、[コードの着色](#コードの着色) を参照してください。
+
+## ライセンス
+
+Copyright © gw31415
+
+biro は [GNU General Public License 第 3 版のみ（GPL-3.0-only）](LICENSE) で配布しています。第三者のソフトウェアにはそれぞれのライセンスが適用されます。著作権表示とライセンスは、[配布アーカイブ](https://github.com/gw31415/biro/releases) 内の `notices/` に収録しています。Homebrew で導入した場合は `$(brew --prefix biro)/share/biro/notices/` にあります。
