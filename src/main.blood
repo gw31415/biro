@@ -1,0 +1,92 @@
+namespace biro
+
+priv const USAGE: str = "Usage: biro [-l LANG | --language LANG] [--color=auto|always|never] [--] [FILE|-]\n       biro -h | --help\n"
+
+@derive(Copy)
+priv enum ColorMode { Auto, Always, Never }
+
+priv struct Options {
+    language: str,
+    color: ColorMode,
+    file: Option<std.path.OsPath>,
+}
+
+priv fn valid_language(id: str) -> bool {
+    if id.is_empty() || id == "." || id == ".." || id.contains("/") || id.contains("\\") { return false }
+    for c in id.chars() {
+        let n: u32 = c
+        if n < 32 || (n >= 127 && n <= 159) { return false }
+    }
+    true
+}
+
+priv fn parse_options(args: Vec<std.bytes.Bytes>) -> Option<Options> {
+    let color: Option<ColorMode> = .None
+    let language: Option<str> = .None
+    let file: Option<std.path.OsPath> = .None
+    let positional = false
+    let i: u64 = 0
+    while i < args.len() {
+        let arg = args[i].to_str() ?? ""
+        if !positional && arg == "--" {
+            positional = true
+        } else if !positional && (arg == "-l" || arg == "--language") {
+            i += 1
+            if language.is_some() || i == args.len() { return .None }
+            let id = args[i].to_str() ?? ""
+            if !valid_language(id) || id.starts_with("-") { return .None }
+            language = .Some(move id)
+        } else if !positional && arg.starts_with("--color=") {
+            if color.is_some() { return .None }
+            color = match arg {
+                "--color=always" => .Some(.Always),
+                "--color=never" => .Some(.Never),
+                "--color=auto" => .Some(.Auto),
+                _ => return .None,
+            }
+        } else {
+            if file.is_some() { return .None }
+            if !positional && args[i].len() > 1 && args[i].byte(0) == 45 { return .None }
+            file = .Some(std.path.OsPath.from_bytes(args[i]))
+        }
+        i += 1
+    }
+    if file is .Some(path) {
+        if path == std.path.OsPath.from_str("-") { file = .None }
+    }
+    .Some(Options { language: language.unwrap_or("plaintext"), color: color.unwrap_or(.Auto), file })
+}
+
+priv fn use_color(mode: ColorMode) -> bool needs { std.sys.Stdio, std.sys.Env } {
+    match mode {
+        .Always => true,
+        .Never => false,
+        .Auto => std.sys.Stdio.is_tty(1) && std.sys.Env.var("TERM").unwrap_or("") != "dumb" &&
+            std.sys.Env.var_bytes("NO_COLOR").unwrap_or(std.bytes.Bytes.new()).is_empty(),
+    }
+}
+
+pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Signals } {
+    let args = std.os.args_bytes()
+    if args.len() == 1 {
+        let arg = args[0].to_str() ?? ""
+        if arg == "--help" || arg == "-h" {
+            let _ = write_output(USAGE) catch { std.sys.IoError { .. } => return io_error() }
+            return 0
+        }
+    }
+    let .Some(options) = parse_options(args) else {
+        std.sys.Stdio.eprintln("biro: invalid arguments. Try 'biro --help'.")
+        return 2
+    }
+    run_input(options, use_color(options.color)) catch {
+        Interrupted { status } => return status,
+        std.sys.IoError { .. } => return io_error(),
+    }
+    0
+}
+
+priv fn io_error() -> u8 needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln("biro: input or output error")
+    1
+}

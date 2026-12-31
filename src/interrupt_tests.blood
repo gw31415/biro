@@ -1,0 +1,17 @@
+namespace biro
+
+test "the first interrupt survives child cleanup" {
+    provide { std.sys.Signals.Test } {
+        let watch = std.sys.Signals.open([.Int, .Hup, .Term])?
+        let w = Interrupt { watch: move watch, status: std.sync.Atomic.new(0) }
+        assert !check_interrupt(w)
+        std.sys.Signals.Test.inject(.Int)
+        assert check_interrupt(w)
+        std.sys.Signals.Test.inject(.Term)
+        assert check_interrupt(w)
+        let Interrupt { watch, status } = move w
+        watch.close()?
+        assert status.load(.Relaxed) == 130
+        assert std.sys.Signals.Test.open_count() == 0
+    }
+}

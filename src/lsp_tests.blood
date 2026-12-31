@@ -1,0 +1,48 @@
+namespace biro
+
+test "LSP frame length is unique, bounded, case insensitive and decimal" {
+    assert (content_length("Content-Type: application/json\r\ncontent-length: 8388608") ?? 0) == 8388608
+    let invalid = [
+        "", "Content-Type: other", "Content-Length: 0", "Content-Length: 8388609",
+        "Content-Length: 9999999999999999999999999", "Content-Length: 10\r\nContent-Length: 1",
+        "Content-Length: -1", "Content-Length: +5", "Content-Length: 0x10",
+        "Content-Length : 1\r\nContent-Length: 2", "X: x\nContent-Length: 1\r\nContent-Length: 2",
+    ]
+    for header in invalid {
+        assert (content_length(header) ?? 0) == 0
+    }
+}
+
+test "LSP uses a single encoded virtual path component" {
+    assert document_uri("file:///tmp", "a #%?🐈.rs") == "file:///tmp/virtual/a%20%23%25%3F%F0%9F%90%88.rs"
+    assert document_uri("file:///tmp", "..") == "file:///tmp/virtual/stdin"
+}
+
+test "LSP rejects bad responses and initialization errors" {
+    let invalid = [
+        r#"{"jsonrpc":"2.0","method":"window/showMessage","params":{"type":1}}"#,
+        r#"{"jsonrpc":"2.0","id":"2","result":null}"#,
+        r#"{"jsonrpc":"2.0","id":3,"result":null}"#,
+        r#"{"jsonrpc":"2.0","id":2,"result":null}{}"#,
+        r#"{"jsonrpc":"2.0","id":2,"result":null,"result":null}"#,
+        r#"{"jsonrpc":"2.0","id":2,"result":{"data":[-1]}}"#,
+        r#"{"jsonrpc":"2.0","id":2,"result":{"data":[2147483648]}}"#,
+        r#"{"jsonrpc":"2.0","id":2,"result":{"data":[1.0]}}"#,
+        r#"{"jsonrpc":"2.0","id":2,"result":{}}"#,
+    ]
+    for body in invalid {
+        let reply: Option<Reply> = try parse_rpc(body, 2)
+        assert reply.is_none()
+    }
+}
+
+test "LSP accepts reordered response fields and a single retry" {
+    let data = r#"{"result":{"data":[0,1,2,3,4]},"jsonrpc":"2.0","id":2}"#
+    let reply = parse_rpc(data, 2) ?? .Ignore
+    assert reply is .Data(_)
+    let retry = r#"{"jsonrpc":"2.0","id":2,"error":{"code":-32801,"message":"retry"}}"#
+    assert (parse_rpc(retry, 2) ?? .Ignore) is .Modified
+    let again = r#"{"jsonrpc":"2.0","id":3,"error":{"code":-32801,"message":"retry"}}"#
+    let refused: Option<Reply> = try parse_rpc(again, 3)
+    assert refused.is_none()
+}

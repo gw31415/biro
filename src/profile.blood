@@ -1,0 +1,21 @@
+namespace biro
+
+// Resolve from the installed executable. The caller's cwd is never a search path.
+priv fn installed_profile(exe: str) -> str {
+    if !exe.starts_with("/") { return "" }
+    let flavor = std.path.host_flavor()
+    let bin = std.path.parent_in(flavor, exe) ?? ""
+    if (std.path.file_name(bin) ?? "") != "bin" { return "" }
+    let prefix = std.path.parent_in(flavor, bin) ?? ""
+    if prefix.is_empty() { return "" }
+    std.path.join(prefix, "share/biro/kakehashi.toml")
+}
+
+pub fn profile_path() -> str needs { std.sys.Process, std.sys.Fs } {
+    let path = installed_profile(std.sys.Process.self_path() ?? "")
+    if path.is_empty() { return "" }
+    let profile = std.sys.Fs.read_regular_bounded(path, 65536) catch {
+        std.sys.IoError { .. } => return "",
+    }
+    if profile.is_empty() { "" } else { path }
+}

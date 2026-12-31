@@ -2,7 +2,7 @@
 
 **推奨は、言語名への変換を kakehashi に一元化すること。** Diff のクエリは旧名と新名のどちらを使うかを選び、拡張子または末尾名を渡す。biro は言語の対応表を持たない。kakehashi 1.1.0 のまま、言語別の分岐を持たない [試作クエリ](injections.scm) で 8 言語の混在を確認した。
 
-これは [設計書](../../DESIGN.md) §4 の「言語ごとにクエリを追加する」という前提を見直すための調査結果。配布用の runtime は従来のまま。採用時は既存の `runtime/queries/diff/injections.scm` を試作クエリで置き換える。旧版と併用すると同じ領域を二重に捕捉し得る。
+この方式を [設計書](../../DESIGN.md) §4 と [配布クエリ](../../runtime/queries/diff/injections.scm) に採用した。調査時の試作は記録として残し、再現試験では配布クエリを直接読み込む。
 
 ## 1. 利用者に見せる振る舞い
 
@@ -13,7 +13,7 @@ idiff old.rs new.py
 biro -l rust < snippet
 ```
 
-上記は実装後の利用例。今回試験したのは kakehashi の実行ファイルと LSP であり、Blood 版の CLI はまだない。
+以下の調査では LSP を直接試験した。Blood 版の CLI の試験は [verification/cli.py](../../verification/cli.py) に収録した。
 
 | 主体 | 持つ知識と責務 |
 |---|---|

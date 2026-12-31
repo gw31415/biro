@@ -1,0 +1,28 @@
+namespace biro
+
+priv fn accepts_init(body: str) -> bool {
+    let reply: Option<Reply> = try parse_rpc(body, 1)
+    reply.is_some()
+}
+
+test "reject ambiguous JSON fields before disclosing document text" {
+    let good = r#"{"jsonrpc":"2.0","id":1,"result":{"serverInfo":{"name":"kakehashi","version":"1.1.0"},"capabilities":{"positionEncoding":"utf-16","semanticTokensProvider":{"legend":{"tokenTypes":["keyword"],"tokenModifiers":[]},"full":true}}}}"#
+    assert accepts_init(good)
+    assert !accepts_init(good.replace(r#""utf-16""#, r#""utf-16","positionEncoding":"utf-8""#))
+    assert !accepts_init(good.replace(r#""1.1.0""#, r#""1.1.0","version":"2""#))
+    assert !accepts_init(good.replace(r#""legend":"#, r#""legend":{},"legend":"#))
+    assert !accepts_init(good.replace("[]", r#"[],"tokenModifiers":["declaration"]"#))
+    assert !accepts_init(good.replace("[]", r#"[""]"#))
+    assert !accepts_init(good.replace("true", "false"))
+    assert accepts_init(r#"{"jsonrpc":"2.0","method":"window/showMessage","params":{"type":3}}"#)
+    assert !accepts_init(r#"{"jsonrpc":"2.0","method":"window/showMessage","params":{"type":3,"type":1}}"#)
+    assert !accepts_init(r#"{"jsonrpc":"2.0","params":{"type":3,"typ\u0065":1},"method":"window/showMessage"}"#)
+}
+
+test "legend count bounded before decoding extra names" {
+    let names = std.json.Cursor.new(r#"["a","b"]"#)
+    let exact: Option<Vec<str>> = try legend_names(names, 2)
+    let over: Option<Vec<str>> = try legend_names(names, 1)
+    assert exact.is_some()
+    assert over.is_none()
+}

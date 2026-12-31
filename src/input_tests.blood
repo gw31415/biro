@@ -1,0 +1,31 @@
+namespace biro
+
+test "virtual name takes the final path component only" {
+    assert name_hint(.None) == "stdin"
+    assert name_hint(.Some(std.path.OsPath.from_str("dir/a b.rs"))) == "a b.rs"
+    let invalid: Vec<u8> = [47, 255]
+    assert name_hint(.Some(std.path.OsPath.from_bytes(invalid))) == "stdin"
+}
+
+test "probe one byte past the document limit, then stream with bounded reads" {
+    provide { std.sys.Host } {
+        provide { std.sys.Stdio.Capture } {
+            let options = Options { file: .None, color: .Always, language: "plaintext" }
+            let bytes: Vec<u8> = Vec.filled(DOCUMENT_LIMIT, 65)
+            let s = Input { pending: std.bytes.Bytes.from_vec(move bytes), output: std.bytes.Bytes.new(), analyzing: true }
+            assert read_budget(s) == 1
+            assert advance_input(mut s, DOCUMENT_LIMIT, options) ?? false
+            assert std.sys.Stdio.Capture.stdout_bytes().is_empty()
+            s.pending.push_byte(13)
+            assert advance_input(mut s, 1, options) ?? false
+            assert read_budget(s) == READ_SIZE
+            assert s.pending.len() == 1
+            assert std.sys.Stdio.Capture.stdout_bytes().len() == DOCUMENT_LIMIT
+            s.pending.push_byte(10)
+            assert advance_input(mut s, 1, options) ?? false
+            assert s.pending.is_empty()
+            assert std.sys.Stdio.Capture.stdout_bytes().len() == DOCUMENT_LIMIT + 2
+            assert std.sys.Stdio.Capture.stderr_bytes().is_empty()
+        }
+    }
+}

@@ -1,0 +1,51 @@
+namespace biro
+
+priv fn expect_chunks(input: [u8], expected: str) {
+    for split in 0..=input.len() {
+        let out = std.bytes.Bytes.new()
+        let used = escape_chunk(input[0..split], false, mut out)
+        assert used <= split && split - used <= 3
+        assert escape_chunk(input[used..input.len()], true, mut out) == input.len() - used
+        assert (out.to_str() ?? "") == expected
+    }
+}
+
+test "escape at every split, including inside CRLF, C1 and incomplete UTF-8" {
+    let safe = "abcdefghijklmnopqrstuvwxyz0123456789\r\n\t日本語🚀"
+    assert eligible(safe)
+    assert !eligible("")
+    expect_chunks(safe, safe)
+    let data: Vec<u8> = [0,9,10,13,10,13,27,127,194,128,194,159,194,160,255,237,160,128,192,175,240,159,154]
+    assert !eligible(data)
+    expect_chunks(data, "\\x00\t\n\r\n\\x0D\\x1B\\x7F\\u{80}\\u{9F} \\xFF\\xED\\xA0\\x80\\xC0\\xAF\\xF0\\x9F\\x9A")
+    expect_chunks("a\r", "a\\x0D")
+}
+
+test "eligibility rejects every control except permitted whitespace" {
+    let bytes = std.bytes.Bytes.new()
+    for b in 0..256 {
+        bytes.clear()
+        bytes.push_str("abcdefghijklmnopqrstuvwxyz0123456789")
+        bytes.push_byte(b.to_u8())
+        assert eligible(bytes) == (b == 9 || b == 10 || (b >= 32 && b < 127))
+    }
+    for b in 128..160 {
+        bytes.clear()
+        bytes.push_byte(194)
+        bytes.push_byte(b.to_u8())
+        assert !eligible(bytes)
+    }
+}
+
+test "fixed SGR, reordered legend, red wins and final token resets" {
+    let text = "+-abcd efgh"
+    let types: Vec<str> = ["operator","type","function","keyword","string","number","comment","variable"]
+    let data: Vec<u32> = [
+        0,0,1,0,2, 0,1,1,0,3, 0,1,1,1,0, 0,1,1,2,0, 0,1,1,3,0,
+        0,1,1,4,0, 0,2,1,7,0, 0,1,1,0,0, 0,1,1,5,0, 0,1,1,6,0,
+    ]
+    let spans = decode_spans(text, data, types, ["deprecated", "declaration"]) ?? []
+    let out = std.bytes.Bytes.new()
+    render(text, spans, mut out)
+    assert (out.to_str() ?? "") == "\x1b[32m+\x1b[0m\x1b[31m-\x1b[0m\x1b[1;34ma\x1b[0m\x1b[34mb\x1b[0m\x1b[35mc\x1b[0m\x1b[33md\x1b[0m ef\x1b[36mg\x1b[0m\x1b[2mh\x1b[0m"
+}

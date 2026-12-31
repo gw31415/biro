@@ -1,0 +1,8 @@
+namespace biro
+
+test "runtime profile must resolve relative to an installed binary" {
+    assert installed_profile("/opt/biro/bin/biro") == "/opt/biro/share/biro/kakehashi.toml"
+    assert installed_profile("bin/biro") == ""
+    assert installed_profile("/tmp/biro") == ""
+    assert installed_profile("") == ""
+}

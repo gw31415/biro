@@ -21,7 +21,7 @@ def run(root):
     shutil.copyfile(probe.RUNTIME / config.name, config)
     overlay = root / "queries/diff/injections.scm"
     overlay.parent.mkdir(parents=True)
-    query = (HERE / "injections.scm").read_text()
+    query = (probe.RUNTIME / "queries/diff/injections.scm").read_text()
     overlay.write_text(query)
 
     def tokens(text, name="stdin", lang="plaintext"):
@@ -32,16 +32,7 @@ def run(root):
             if item not in rows:
                 raise AssertionError((item, rows[:30]))
 
-    cases = [
-        ("src/lib.rs", "let x = 1;", "keyword", "let"),
-        ("pkg/main.py", "def f(): pass", "keyword", "def"),
-        ("a.min.js", "const y = 3;", "keyword", "const"),
-        ("lib.d.ts", "type T = string;", "keyword", "type"),
-        ("app.go", "package main", "keyword", "package"),
-        ("hello.cpp", "int x = 2;", "type.defaultLibrary", "int"),
-        ("ci.sh", 'echo "$HOME"', "function.defaultLibrary", "echo"),
-        ("src/Makefile", "target: dep", "function", "target"),
-    ]
+    cases = probe.LANGUAGES
     rows = tokens("".join(patch(path, text) for path, text, *_ in cases))
     for i, (path, _, kind, value) in enumerate(cases):
         require(rows, (5*i+3, 1, kind, value), (5*i+4, 1, kind, value))

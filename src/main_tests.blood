@@ -1,0 +1,63 @@
+namespace biro
+
+priv fn parse_words(words: Vec<str>) -> Option<Options> {
+    let args: Vec<std.bytes.Bytes> = []
+    for word in words {
+        let arg = std.bytes.Bytes.new()
+        arg.push_str(word)
+        args.push(move arg)
+    }
+    parse_options(args)
+}
+
+test "default language is inferred, explicit options preserve names" {
+    let defaults = parse_words([])
+    assert defaults.is_some()
+    if defaults is .Some(o) {
+        assert o.language == "plaintext"
+        assert o.color is .Auto
+        assert o.file.is_none()
+    }
+    let explicit = parse_words(["--language", "C++", "--color=always", "--", "--help"])
+    assert explicit.is_some()
+    if explicit is .Some(o) {
+        assert o.language == "C++"
+        assert o.color is .Always
+        assert name_hint(o.file) == "--help"
+    }
+    assert parse_words(["-", "-l", "diff"]).is_some()
+}
+
+test "reject invalid IDs, repeated options, extra operands and mixed help" {
+    for id in ["", ".", "..", "a/b", "a\\b", "r\nt", "x\u{85}", "--help"] {
+        assert parse_words(["-l", id.clone()]).is_none()
+    }
+    assert parse_words(["--language"]).is_none()
+    assert parse_words(["--help", "file"]).is_none()
+    assert parse_words(["--bad"]).is_none()
+    assert parse_words(["-", "-"]).is_none()
+    assert parse_words(["--color=always", "--color=always"]).is_none()
+    assert parse_words(["--color=random"]).is_none()
+    assert parse_words(["-l", "go", "--language", "go"]).is_none()
+}
+
+test "explicit color takes precedence over TTY and environment" {
+    provide { std.sys.Env.Test, std.sys.Stdio.Capture } {
+        assert !use_color(.Auto)
+        assert use_color(.Always)
+        std.sys.Stdio.Capture.set_tty(true)
+        assert use_color(.Auto)
+        assert !use_color(.Never)
+        std.sys.Env.Test.set("NO_COLOR", "")
+        assert use_color(.Auto)
+        std.sys.Env.Test.set("TERM", "dumb")
+        assert !use_color(.Auto)
+        std.sys.Env.Test.set("TERM", "xterm")
+        let bytes: Vec<u8> = [255]
+        let _ = try std.sys.Env.Test.set_bytes("NO_COLOR", bytes)
+        assert !use_color(.Auto)
+        std.sys.Env.Test.set("NO_COLOR", "0")
+        assert !use_color(.Auto)
+        assert use_color(.Always)
+    }
+}

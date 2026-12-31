@@ -1,6 +1,6 @@
 # biro 設計書
 
-**biro は Blood で実装する、標準出力向けのシンタックスハイライトフィルタ。** ファイルまたは標準入力の 1 文書を受け取り、kakehashi が返す semantic tokens に従って端末の文字色を付ける。実装前の設計と、解析経路の実測結果をまとめた。
+**biro は Blood で実装した、標準出力向けのシンタックスハイライトフィルタ。** ファイルまたは標準入力の 1 文書を受け取り、kakehashi が返す semantic tokens に従って端末の文字色を付ける。導入方法は [README](README.md) を参照。
 
 ```sh
 biro main.rs
@@ -24,7 +24,7 @@ biro -h | --help
 | FILE なし、または `-` | stdin を EOF まで読む。仮想名は `stdin`。未指定なら同じ推定を使う。確実に指定したいときは `-l` |
 | `-l LANG` | ファイル名より優先し、kakehashi の言語 ID をそのまま渡す。`plaintext` は上記の推定を意味する |
 
-- 1 回 1 入力。引数で指定したファイルだけを開く。文書に書かれたパスを開かない。言語 ID は空、制御文字、パス区切り、単独の `.` と `..` を拒否する。別名や拡張子の一覧を CLI に持たない。
+- 1 回 1 入力。引数で指定したファイルだけを開く。文書に書かれたパスを開かない。言語 ID は空、先頭のハイフン、制御文字、パス区切り、単独の `.` と `..` を拒否する。別名や拡張子の一覧を CLI に持たない。
 - `auto` は stdout が TTY、`TERM` が `dumb` 以外、`NO_COLOR` が未設定または空のときだけ着色。明示的な `always` / `never` が優先。無色時は解析を省く。パイプに色を渡すには `--color=always` を使う。
 - stdout は表示結果だけ。エラーは stderr。入力由来の制御文字を可視化するため、閲覧用の出力となる。タブ、空白、行順、LF・CRLF、末尾改行の有無を保つ。
 - 端末幅の測定、改行の追加、検索、スクロール、ページャの選択と起動、差分の生成、原本の探索を行わない。テーマ、独自のユーザー設定、常駐サービスも設けない。
@@ -53,15 +53,15 @@ stdin / FILE → Input → Document ──────────────�
 | TokenSource | `(name, languageId, text) → Spans / Empty / Failure`。子プロセス、LSP と座標変換を内包 |
 | Renderer | 元のバイト列と検証済み区間を先頭から走査し、固定の色と表示用エスケープを出力 |
 
-`Span` は元文書上の **UTF-8 バイト半開区間** と種別名・修飾子集合。Renderer に言語名、ファイル名、AST、LSP の数値 ID を渡さない。TokenSource は ANSI を生成しない。純粋な座標変換と描画は合成したトークンだけでテストできる。差分用の分岐、ハンク解析器、旧新の再構成、拡張用の外部プロトコルを足さない。
+`Span` は元文書上の **UTF-8 バイト半開区間** と表示種別の列挙値。種別名と修飾子は [spans.blood](src/spans.blood) で解決する。Renderer に言語名、ファイル名、AST、LSP の数値 ID を渡さない。TokenSource は ANSI を生成しない。純粋な座標変換と描画は合成したトークンだけでテストできる。差分用の分岐、ハンク解析器、旧新の再構成、拡張用の外部プロトコルを足さない。
 
 ### Blood の実装方針
 
-対象は Unix、最初の試験環境は Linux x86-64。Blood は開発初期のため [v0.0.28](https://github.com/anomalyco/blood/tree/v0.0.28) を基準に、言語と依存パッケージの版をそろえる。次は公開ソースで確認した実装候補。Blood でのビルド・動作確認は実装フェーズで行う。
+対象は Unix、最初の試験環境は Linux x86-64。Blood は開発初期のため [v0.0.28](https://github.com/anomalyco/blood/tree/v0.0.28) を基準に、言語と依存パッケージの版をそろえる。本体は [src/](src/) にあり、Blood 標準ライブラリのみでビルドできる。
 
-- [標準入出力](https://github.com/anomalyco/blood/blob/v0.0.28/std/sys/host.blood) は `std.sys.Stdio.is_tty(1)`、`read_in`、`write_out_no_sigpipe` を使う。ファイルと stdin は同じチャンク読み取り処理へ渡す。未検証入力はバイト列で保持し、UTF-8 確認後だけ解析用文字列にする。
+- [標準入出力](https://github.com/anomalyco/blood/blob/v0.0.28/std/sys/host.blood) は `std.sys.Stdio.is_tty(1)`、`read_in_max`、`write_out_no_sigpipe` を使う。ファイルと stdin は同じチャンク読み取り処理へ渡す。未検証入力はバイト列で保持し、UTF-8 確認後だけ解析用文字列にする。
 - [子プロセス](https://github.com/anomalyco/blood/blob/v0.0.28/std/sys/process/capture.blood) は `std.sys.spawn_io` と `IoChild`。stdin は Pipe、stdout は Capture、stderr は Null、独立したプロセスグループで起動する。ハンドルの所有者をセッション 1 個に限定し、最後に `wait` または `abort` で必ず一度消費する。
-- [pkg/jsonrpc](https://github.com/anomalyco/blood/tree/v0.0.28/pkg/jsonrpc) は JSON-RPC のメッセージを担当する。LSP の `Content-Length` フレームは別に実装する。コンパイラ内部の LSP 実装には依存しない。I/O の `needs` と `fails` は境界に寄せ、座標変換と色の決定はホスト機能に依存させない。
+- [lsp.blood](src/lsp.blood) で `Content-Length` フレームを処理する。大きくなるトークン配列は `std.json.Pull` で順に読み、JSON ツリーを作らず整数列にする。初期化応答は `std.json.Cursor` で必要なフィールドの重複も検査する。コンパイラ内部の LSP 実装には依存しない。I/O の `needs` と `fails` は境界に寄せ、座標変換と色の決定はホスト機能に依存させない。
 
 ## 3. 読み取りと解析
 
@@ -78,7 +78,7 @@ stdin / FILE → Input → Document ──────────────�
 基準は [kakehashi v1.1.0](https://github.com/atusy/kakehashi/tree/v1.1.0)。[解析用 Rust モジュール](https://github.com/atusy/kakehashi/blob/v1.1.0/src/lib.rs) は非公開なので標準入出力の LSP を使う。パーサ、クエリ、言語推定、埋め込みとトークン抽出の管理を kakehashi に任せる。
 
 1. 解析対象が確定してから、信頼する PATH の絶対パス要素で実行ファイルを解決する。1 回の呼び出しで子は最大 1 個。シェルを介さず `kakehashi --config-file <配布プロファイルの絶対パス>` を実行する。
-2. [runtime/](runtime/) を一式で `<prefix>/share/biro/` に配置し、インストール時に絶対パスを確定する。[kakehashi.toml](runtime/kakehashi.toml) は kakehashi 標準形式の配布資産。通常のユーザー・作業場所の設定を自動で読み込ませず、外部言語サーバーを設定しない。`searchPaths` はプロファイルのディレクトリと kakehashi のデータ領域。標準の `KAKEHASHI_DATA_DIR` を指定する場合は絶対パスを使う。
+2. [runtime/](runtime/) を一式で `<prefix>/share/biro/` に配置し、起動した `<prefix>/bin/biro` の実体パスから位置を確定する。[kakehashi.toml](runtime/kakehashi.toml) は kakehashi 標準形式の配布資産。通常のユーザー・作業場所の設定を自動で読み込ませず、外部言語サーバーを設定しない。`searchPaths` はプロファイルのディレクトリと kakehashi のデータ領域。標準の `KAKEHASHI_DATA_DIR` を指定する場合は絶対パスを使う。
 3. 子の cwd と root URI は専用の空の一時ディレクトリ（0700）。文書は保存せず、仮想 `file:` URI に末尾名を単一の要素としてパーセント符号化する。無効な名前は `stdin` に置き換える。ファイル名は言語判定のヒントに限る。
 4. プロファイルと初期化オプションの両方で `languages._.autoInstall=false`。パーサの導入は表示前の別操作とする。配布プロファイルの欠落・読み込み不能、相対データ領域、一時領域の作成失敗では解析しない。実行ファイル、ネイティブパーサ、配布資産、環境は信頼する。プロセス分離によるサンドボックスは想定しない。
 
@@ -87,9 +87,9 @@ stdin / FILE → Input → Document ──────────────�
 1. `initialize` は `processId=null`、上記の root URI と初期化オプションを送る。位置は UTF-16、semantic tokens は relative、full、標準種別と修飾子一覧、重複と複数行は非対応。動的登録と refresh は要求しない。
 2. `serverInfo` が kakehashi 1.1.0、位置が UTF-16（省略可）、full が true またはオブジェクト、legend が使用可能なら `initialized`。対応版は結合試験を通して追加する。設定失敗後に既定値で起動し得るため、初期化中に `window/showMessage` のエラー（type 1）を受けたら成功応答が続いても文書を送らない。
 3. `textDocument/didOpen`（version 1、§1 の ID、本文）→ `textDocument/semanticTokens/full` → `textDocument/didClose`。未完の要求は一度に 1 個、応答は ID で照合。`ContentModified`（−32801）のみ期限内に 1 回再要求。正規の null 結果・空の `data` は Empty。エラーや不正応答は Failure。
-4. UTF-8 のバイト数を `Content-Length` にする。ヘッダ 8 KiB、本文 1 フレーム 8 MiB、JSON 深度は Blood のデコーダ上限まで。長さの欠落・重複・桁あふれ・超過は確保前に拒否する。エラー通知は解析中も受信時点で中止し、ほかの通知は捨て、未対応のサーバー要求には −32601 を返す。
+4. UTF-8 のバイト数を `Content-Length` にする。ヘッダ 8 KiB、本文 1 フレーム 8 MiB、送受信の合計 32 MiB、legend は種別 65,536 件、修飾子 32 件まで。JSON 深度は Blood のデコーダ上限まで。長さの欠落・重複・桁あふれ・超過は確保前に拒否する。エラー通知は解析中も受信時点で中止し、ほかの通知は捨て、未対応のサーバー要求には −32601 を返す。
 5. セッション開始から解析まで単調時計で 3 秒。子には終了猶予を含む 3.1 秒の `Command.timeout_ns` を設定。`write_some` の部分書き込み位置を保持し、WouldBlock では短い `read_stdout_within` を挟む。短い読み取り待ちの TimedOut は全体の期限内なら再試行する。通知の連続でも期限を更新しない。待機中の送受信量を制限し、未送信メッセージを無制限にためない。
-6. 正常時は `shutdown` の応答後に `exit` と stdin のクローズ。両メッセージは `params` キーを省略し、Blood の `encode_request_no_params_into` と `encode_notification_no_params_into` を使う。終了期限は shutdown 送信開始から 100 ms とセッション開始から 3.1 秒の早い方。終了応答待ちと送信にも同じ期限を適用する。短い読み取りで stdout を排出しつつ `try_wait` で終了を確認してから `wait` で消費する。期限超過・通信異常・割り込み検出時は未消費のハンドルを `abort` で回収する。一時領域を片付けてから描画。解析結果が確定した後の終了処理失敗では有効なトークンを残す。OS の停止や強制終了による清掃不能までは保証しない。
+6. 正常時は `shutdown` の応答後に `exit` と stdin のクローズ。両メッセージは `params` キーを省略し、固定 JSON を送る。終了期限は shutdown 送信開始から 100 ms とセッション開始から 3.1 秒の早い方。終了応答待ちと送信にも同じ期限を適用する。短い読み取りで stdout を排出しつつ `try_wait` で終了を確認してから `wait` で消費する。期限超過・通信異常・割り込み検出時は未消費のハンドルを `abort` で回収する。一時領域を片付けてから描画。解析結果が確定した後の終了処理失敗では有効なトークンを残す。解析中の SIGINT、SIGTERM、SIGHUP は子と一時領域を回収して 130、143、129 で終了する。OS の停止や強制終了による清掃不能までは保証しない。
 
 ## 4. Diff の扱い
 
@@ -102,9 +102,9 @@ stdin / FILE → Input → Document ──────────────�
 
 例えば `+    let x = 2;` では、実機から `+    ` に `operator.declaration`、`let` に `keyword`、`2` に `number` が返った。biro は返された順に色を当てる。表示のために既存の LSP 修飾子を転用するため、別言語が同じ組を返した場合も同色になる。配布プロファイルはこの表示専用とする。
 
-**初版の範囲**　通常の `diff -u` が生成する、ヘッダと本文が `source` 直下で並ぶ形式を対象にした。未引用の小文字 `.rs` / `.py` と TAB 区切りの日時に対応。ほかの拡張子は基本の差分色のみ。これは差分内の埋め込みに限った制約で、単独のソースは導入済みの各言語が対象。言語追加時はクエリにパターンと試験を追加し、Blood の処理は変更しない。
+**言語解決**　通常の `diff -u` が生成する、ヘッダと本文が `source` 直下で並ぶ形式を対象とする。クエリの `@injection.language` に対し `#gsub!` で TAB 以降の日時、外側の二重引用符、ディレクトリを取り除く。最後の拡張子、または `Makefile` のような末尾名を kakehashi に渡す。言語 ID への変換は kakehashi が行う。biro とクエリは言語別の対応表を持たない。[言語解決の検証](research/auto-language/README.md) と実際の CLI で Rust、Python、JavaScript、TypeScript、Go、C++、Bash、Make の混在を確認した。
 
-**制約**　既定の Diff クエリだけではコードを解析しない。今回の `@injection.filename` の試験でも拡張子からの自動解決は確認できなかった。行ごとの注入では複数行コメントや関数定義の文脈が失われる。`injection.combined` は同じ言語とパターンの別ハンクまで結合するため採用しない。引用付きラベル、別の構文木形状、ヘッダと紛らわしい本文などでは誤着色し得る。旧新それぞれの原本に相当する正確な解析は保証しない。
+**制約**　既定の Diff クエリだけではコードを解析しない。今回の `@injection.filename` の試験でも拡張子からの自動解決は確認できなかった。行ごとの注入では複数行コメントや関数定義の文脈が失われる。`injection.combined` は同じ言語とパターンの別ハンクまで結合するため採用しない。複雑なエスケープを含むラベル、別の構文木形状、ヘッダと紛らわしい本文などでは誤着色し得る。旧新それぞれの原本に相当する正確な解析は保証しない。
 
 ## 5. トークンから表示へ
 

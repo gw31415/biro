@@ -12,6 +12,16 @@ TYPES = ("namespace type class enum interface struct typeParameter parameter var
          "string number regexp operator decorator").split()
 MODS = ("declaration definition readonly static deprecated abstract async "
         "modification documentation defaultLibrary").split()
+LANGUAGES = [
+    ("src/lib.rs", "let x = 1;", "keyword", "let"),
+    ("pkg/main.py", "def f(): pass", "keyword", "def"),
+    ("a.min.js", "const y = 3;", "keyword", "const"),
+    ("lib.d.ts", "type T = string;", "keyword", "type"),
+    ("app.go", "package main", "keyword", "package"),
+    ("hello.cpp", "int x = 2;", "type.defaultLibrary", "int"),
+    ("ci.sh", 'echo "$HOME"', "function.defaultLibrary", "echo"),
+    ("src/Makefile", "target: dep", "function", "target"),
+]
 PATCH = """--- a.rs
 +++ b.rs
 @@ -1,3 +1,3 @@
@@ -165,9 +175,8 @@ def run(root):
     (root / rel).parent.mkdir(parents=True)
     overlay = (root / rel)
     test_query = (RUNTIME / rel).read_text()
-    overlay.write_text(test_query.replace(
-        '(#set! injection.language "rust")', '').replace(
-        '(#set! injection.language "python")', '').replace('@_path', '@injection.filename'))
+    raw_names = "\n".join(line for line in test_query.splitlines() if "#gsub!" not in line)
+    overlay.write_text(raw_names.replace("@injection.language", "@injection.filename"))
     check("filename", mapping, PATCH, [minus, plus], [keyword])
     overlay.write_text("""([(addition) (deletion) (context)] @injection.content
         (#set! injection.language "rust")

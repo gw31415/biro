@@ -1,4 +1,32 @@
-# Language Injection の検証
+# biro 0.1.0 の実測
+
+Linux x86-64、Blood 0.0.28、Clang 19、kakehashi 1.1.0 で確認。手順は [README](../README.md) に記載。
+
+- `blood check`、`blood lint` は指摘 0。`BLOOD_NO_VERDICT_CACHE=1 blood test --release --engine native` は 18 件中 18 件が成功。
+- [CLI のブラックボックス試験](cli.py) は 12 件が成功。実行ファイルを一時ディレクトリから呼び出し、制御文字、1 MiB 境界、TTY、異常応答、期限、割り込み、出力障害を確認。
+- 実サーバーとの結合試験は 2 件が成功。1 件は 8 言語の混在する差分について旧新両方の色を照合。もう 1 件は自動判定、言語切り替え、絵文字、shebang、未知の拡張子を含む 6 入力の照合。SGR を取り除いた本文の一致も検査した。
+- 空のデータ領域で Rust を明示し、`strace -ff -e trace=execve,connect` で実行を追跡した。起動したのは biro と kakehashi の 2 つ。接続は観測されず、本文を無色で表示した。
+
+## 性能
+
+[bench.py](bench.py) を `make bench` で実行した。Blood 既定の x86-64-v3、release ビルド。各入力の出力を一度照合し、その後 9 回の実時間を計測した。毎回プロセスを新規起動し、出力先は /dev/null。着色時は kakehashi の起動から終了、パイプでは Python からの転送も含む。ファイルはページキャッシュに載った状態で、実際の端末の描画時間は含まない。
+
+| 入力 | 中央値 | 最小 – 最大 |
+|---|---:|---:|
+| 無色 79 B | 2.56 ms | 1.99 – 4.48 ms |
+| 無色 16 MiB、パイプ | 43.26 ms | 35.09 – 85.36 ms |
+| 無色 16 MiB、ファイル | 5.44 ms | 4.89 – 6.65 ms |
+| 1 MiB + 1 B、着色を省略 | 3.38 ms | 2.72 – 14.30 ms |
+| Rust 25 B | 99.50 ms | 88.23 – 109.87 ms |
+| unified diff 79 B、自動判定 | 131.27 ms | 114.68 – 182.75 ms |
+| Rust の追加 1,000 行、12,037 B | 144.26 ms | 132.64 – 197.61 ms |
+| Rust のコメント 1 MiB | 423.74 ms | 273.24 – 476.64 ms |
+
+無色の 16 MiB ファイルは汎用 CPU 向けビルドでも同じ方法で測り、中央値 24.10 ms だった。通常ビルドでは ASCII の連続部分をブロック走査できる。着色時は短い入力でも都度サーバーを起動し、結果を待ってから一括で表示する。端末やマシン負荷によって値は変動する。
+
+---
+
+## Language Injection の検証
 
 **結論**　kakehashi 1.1.0 が返す semantic tokens だけで差分記号と行内コードを色分けできた。標準の Diff クエリに、表示用のキャプチャ割り当てと拡張子別の注入クエリを加えた。行をまたぐ正確な旧新の構文解析は今回の方式の対象外。
 
@@ -33,7 +61,7 @@ timeout 30s python3 verification/probe.py
 | explicit | `stdin` と言語 ID `rust` で先頭の `let` が keyword |
 | line-comment | 行単位の注入。削除した複数行コメント内部の `let` を keyword と誤認 |
 | line-gap | 行単位の注入。別ハンクの `let` に前のハンクのコメント状態が移らない |
-| filename | 同じパターンで固定の言語名を外し `@injection.filename` に変えると、Rust の注入は発生しない |
+| filename | ファイル名の加工を外し `@injection.filename` に変えると、Rust の注入は発生しない |
 | combined-shared | 旧新と共通行を同じ Rust パターンで結合。削除行の `/*` に続く追加行の `let new = 2;` まで comment |
 | combined-comment | 配布クエリの旧新別パターンに combined を付加。連続した削除行のコメント内の `let old = 1;` が comment |
 | combined-gap | 同じ旧新別パターンで追加側の `let` は keyword に戻るが、離れたハンクの削除行まで comment |
@@ -57,7 +85,7 @@ mixed の行 5 は `+    let x = 2;`。実際の応答を抜粋する。
 ## 挙動を裏付けるソース
 
 - [標準の対応表](https://github.com/atusy/kakehashi/blob/v1.1.0/src/config/defaults.rs) では `diff.plus` と `diff.minus` の出力先が空。導入した Diff の標準 injections.scm は comment のみを指定していた。
-- [言語解決](https://github.com/atusy/kakehashi/blob/v1.1.0/src/language/injection/language.rs) は固定名、info string、`@injection.language` を扱う。追加実験では `#gsub!` による `.rs` → `rust` の明示的な変換でも注入できた。配布クエリには条件と注入先を分けて読める `#match?` と `#set!` を採用した。
+- [言語解決](https://github.com/atusy/kakehashi/blob/v1.1.0/src/language/injection/language.rs) は固定名、info string、`@injection.language` を扱う。追加実験では `#gsub!` による `.rs` → `rust` の明示的な変換でも注入できた。現行の配布クエリでは `#gsub!` で末尾名または拡張子を渡し、kakehashi に言語 ID の解決を任せた。
 - [結合処理](https://github.com/atusy/kakehashi/blob/v1.1.0/src/analysis/semantic/parallel.rs) は言語名とパターン番号をキーにしている。ファイル・ハンクの境界はそのキーに含まれない。
 - [tree-sitter-diff の文法](https://github.com/tree-sitter-grammars/tree-sitter-diff/blob/3f1a49f4033c037654cae6c5826d0d4a447f53cc/grammar.js) では command を伴う block と、source 直下に並ぶ行で木の形が異なる。今回のクエリは後者を対象とする。
 
@@ -76,4 +104,4 @@ b21b3433d80ebee91134d68a9db9d3a4964799fd94296cbef232c76e46acfcf1  rust/injection
 
 ## シェルの個別試験
 
-fish 4.0.2 と代替の biro を使い、[idiff](../examples/idiff.fish) の同一入力・差分あり・先頭がハイフンの存在しないファイル・biro の異常終了・biro 未導入で終了値 0、1、2、2、2 を確認した。[bview](../examples/bview.fish) は擬似端末と代替ページャで、未設定、引数付き、NO_COLOR、TERM=dumb、cat、空、リダイレクト、ページャ失敗、biro 失敗の 9 ケースを確認した。これらはシェル関数の試験であり、Blood 製 CLI の実行試験は実装後に行う。
+fish 4.0.2 と代替の biro を使い、[idiff](../examples/idiff.fish) の同一入力・差分あり・先頭がハイフンの存在しないファイル・biro の異常終了・biro 未導入で終了値 0、1、2、2、2 を確認した。[bview](../examples/bview.fish) は擬似端末と代替ページャで、未設定、引数付き、NO_COLOR、TERM=dumb、cat、空、リダイレクト、ページャ失敗、biro 失敗の 9 ケースを確認した。実際の Blood バイナリとの組み合わせでも [fish.py](fish.py) の試験が通った。
