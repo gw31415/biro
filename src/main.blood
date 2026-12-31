@@ -57,12 +57,21 @@ priv fn parse_options(args: Vec<std.bytes.Bytes>) -> Option<Options> {
     .Some(Options { explicit, language: language.unwrap_or("plaintext"), color: color.unwrap_or(.Auto), files })
 }
 
-priv fn use_color(mode: ColorMode) -> bool needs { std.sys.Stdio, std.sys.Env } {
+@derive(Copy)
+priv enum OutputMode { CopyBytes, PlainView, ColorView }
+
+priv fn output_mode(mode: ColorMode) -> OutputMode needs { std.sys.Stdio, std.sys.Env } {
     match mode {
-        .Always => true,
-        .Never => false,
-        .Auto => std.sys.Stdio.is_tty(1) && std.sys.Env.var("TERM").unwrap_or("") != "dumb" &&
-            std.sys.Env.var_bytes("NO_COLOR").unwrap_or(std.bytes.Bytes.new()).is_empty(),
+        .Always => .ColorView,
+        .Never => .CopyBytes,
+        .Auto => {
+            if !std.sys.Stdio.is_tty(1) { return .CopyBytes }
+            if std.sys.Env.var("TERM").unwrap_or("") == "dumb" ||
+                !std.sys.Env.var_bytes("NO_COLOR").unwrap_or(std.bytes.Bytes.new()).is_empty() {
+                return .PlainView
+            }
+            .ColorView
+        },
     }
 }
 
@@ -79,12 +88,16 @@ pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Env } {
         std.sys.Stdio.eprintln("biro: invalid arguments. Try 'biro --help'.")
         return 2
     }
-    let color = use_color(options.color)
-    let scratch = Scratch { words: [], escapes: std.bytes.Bytes.new() }
+    let mode = output_mode(options.color)
+    let st = stdio_stat(1) ?? return io_error()
+    let output = regular_id(st) ?? return io_error()
+    let write_limit = copy_write_limit(st)
+    let buffer = if mode is .CopyBytes { std.bytes.Bytes.with_capacity(COPY_SIZE) } else { std.bytes.Bytes.new() }
+    let scratch = Scratch { output, write_limit, words: [], buffer: move buffer }
     let status: u8 = 0
     provide { Kakehashi } {
         for file in options.files {
-            let result = run_input(options, file, color, mut scratch) catch {
+            let result = run_input(options, file, mode, mut scratch) catch {
                 std.sys.IoError { .. } => return io_error(),
             }
             if result is .BrokenPipe { return status }

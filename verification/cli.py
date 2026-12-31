@@ -1,11 +1,14 @@
 """Black-box tests for the built Blood executable. No third-party Python modules."""
+from contextlib import contextmanager
 import os
 from pathlib import Path
 import pty
 import random
+import resource
 import select
 import signal
 import shutil
+import socket
 import subprocess
 import sys
 import tempfile
@@ -139,12 +142,28 @@ class CLI(Fixture):
         tests = [noisy, bytes(range(256)), b"\r\n\t\x1b[0m\0\r\x7f\xc2\x9b",
                  b"\xe2\x82\xac\xf0\x80\x80", b"\xed\xa0\x80", b"x\x1b]0;hidden\x07"]
         for raw in tests:
-            for mode in (COLOR, "--color=never"):
-                self.assertTrue(self.cli(mode, data=raw) == escaped(raw), (mode, raw[:40]))
+            self.assertTrue(self.cli(COLOR, data=raw) == escaped(raw))
+            for args in ((), ("--color=auto",), ("--color=never", "-l", "diff")):
+                self.assertTrue(self.cli(*args, data=raw) == raw, (args, raw[:40]))
         for at in [65533, 65534, 65535, LIMIT - 1, LIMIT]:
             raw = b"a" * at + "🍣\r\n".encode() + b"\xff"
             self.assertTrue(self.cli(COLOR, data=raw) == raw[:-1] + b"\\xFF")
-            self.assertTrue(self.cli("--color=never", data=raw) == raw[:-1] + b"\\xFF")
+            self.assertTrue(self.cli("--color=never", data=raw) == raw)
+        self.assertFalse(any(self.cache.iterdir()))
+
+    def test_redirected_file(self):
+        raw = bytes(range(256)) * 4097
+        path = self.root / "binary.rs"
+        path.write_bytes(raw)
+        env = dict(self.env, NO_COLOR="1", TERM="dumb", KAKEHASHI_DATA_DIR=".")
+        for mode in ("--color=auto", "--color=never"):
+            with tempfile.TemporaryFile() as target:
+                proc = subprocess.run([BIN, mode, "-l", "rust", path, "-", path],
+                                      input=SAMPLE, stdout=target, stderr=subprocess.PIPE,
+                                      env=env, timeout=6, check=True)
+                self.assertEqual(proc.stderr, b"")
+                target.seek(0)
+                self.assertTrue(target.read() == raw + SAMPLE + raw)
         self.assertFalse(any(self.cache.iterdir()))
 
     def test_short_ascii_runs(self):
@@ -156,8 +175,7 @@ class CLI(Fixture):
             with self.subTest(stop=stop):
                 raw = b"".join(b"\x1b[0m" + b"a" * n + stop + b"X\t\n" for n in range(68))
                 expected = escaped(raw)
-                for mode in (COLOR, "--color=never"):
-                    self.assertEqual(self.cli(mode, data=raw), expected)
+                self.assertEqual(self.cli(COLOR, data=raw), expected)
 
     def test_whitespace_after_escape(self):
         lines = (b"\t", b"\n", b"x\n", b"x\r\n", b"xxx\r\n", b"xxxxx\r\n", b"ab\tc\td\t")
@@ -166,8 +184,7 @@ class CLI(Fixture):
         raw += b"".join(b"\x1b" + space * n + stop for n in range(1, 68)
                         for space in (b"\t", b"\n") for stop in (b"\0", b"\x7f"))
         expected = escaped(raw)
-        for mode in (COLOR, "--color=never"):
-            self.assertEqual(self.cli(mode, data=raw), expected)
+        self.assertEqual(self.cli(COLOR, data=raw), expected)
 
     def test_mixed_runs(self):
         # Exercise every alignment of CRLF after a group of single-byte
@@ -181,8 +198,7 @@ class CLI(Fixture):
         raw = (dense + sparse + "\u061c\u200e\u202e\u2069\x9b".encode()) * 30
         path = self.root / "binary"
         path.write_bytes(raw)
-        expected = escaped(raw)
-        for mode in (COLOR, "--color=never"):
+        for mode, expected in ((COLOR, escaped(raw)), ("--color=never", raw)):
             self.assertTrue(self.cli(mode, path) == expected)
             self.assertTrue(self.cli(mode, data=raw) == expected)
 
@@ -193,43 +209,128 @@ class CLI(Fixture):
         first = sparse.ljust(65536, b"z")
         (self.root / "large").write_bytes(first)
         (self.root / "small").write_bytes(b"\xff")
-        for mode in (COLOR, "--color=never"):
+        for mode, render in ((COLOR, escaped), ("--color=never", bytes)):
             output = self.cli(mode, "large", "missing", "small", "-", "large",
                               data=b"\x1b", code=1, err=True)
-            self.assertTrue(output == escaped(first) + b"\\xFF\\x1B" + escaped(first))
+            self.assertTrue(output == render(first + b"\xff\x1b" + first))
 
     def test_operand_boundaries(self):
         parts = [b"\r", b"\n\xe2\x80", b"\xae\0", b"\xc2", b"\x9f"]
         for index, raw in enumerate(parts):
             (self.root / str(index)).write_bytes(raw)
-        for mode in (COLOR, "--color=never"):
+        for mode, render in ((COLOR, escaped), ("--color=never", bytes), ("--color=auto", bytes)):
             self.assertEqual(self.cli(mode, "0", "1", "-", "3", "4", "-", data=parts[2]),
-                             b"".join(escaped(raw) for raw in parts))
+                             b"".join(map(render, parts)))
+
+    def test_read_error(self):
+        # Reading a directory fails after open on Linux and macOS.
+        (self.root / "last").write_bytes(b"\xff")
+        for mode, render in ((COLOR, escaped), ("--color=never", bytes), ("--color=auto", bytes)):
+            self.assertEqual(self.cli(mode, "-", ".", "last", code=1, err=True), SAMPLE + render(b"\xff"))
+            with open(os.devnull, "wb") as source:
+                proc = subprocess.run([BIN, mode, "-", "last"], stdin=source, cwd=self.root,
+                                      capture_output=True, env=self.env, timeout=4)
+                self.assertEqual((proc.returncode, proc.stdout), (1, render(b"\xff")))
+                self.assertTrue(proc.stderr)
+
+    def test_self_append(self):
+        # Bound even a regressed executable that keeps reading its own writes.
+        def limit_output():
+            resource.setrlimit(resource.RLIMIT_FSIZE, (4096, 4096))
+
+        target = self.root / "out"
+        target.touch()
+        (self.root / "alias").hardlink_to(target)
+        (self.root / "first").write_bytes(b"A")
+        (self.root / "last").write_bytes(b"B")
+        for mode in ("--color=auto", "--color=never", COLOR):
+            for operand in ("out", "alias", "-"):
+                with self.subTest(mode=mode, operand=operand):
+                    target.write_bytes(b"original")
+                    with target.open("rb") as source, target.open("ab") as sink:
+                        proc = subprocess.run([BIN, mode, "first", operand, "last"],
+                                              cwd=self.root, env=self.env, stdin=source, stdout=sink,
+                                              stderr=subprocess.PIPE, timeout=4, preexec_fn=limit_output)
+                    self.assertEqual(proc.returncode, 1)
+                    self.assertTrue(proc.stderr)
+                    self.assertEqual(target.read_bytes(), b"originalAB")
+
+    @unittest.skipUnless(sys.platform == "linux" and hasattr(socket, "SOCK_SEQPACKET"),
+                         "Linux UNIX sequenced packets")
+    def test_socket_transfer(self):
+        @contextmanager
+        def channel(size):
+            rx, tx = socket.socketpair(socket.AF_UNIX, socket.SOCK_SEQPACKET)
+            with rx, tx:
+                # Linux doubles the request, subject to wmem_max. UNIX packet
+                # payloads must fit the effective send buffer minus 32 bytes.
+                tx.setsockopt(socket.SOL_SOCKET, socket.SO_SNDBUF, size)
+                if tx.getsockopt(socket.SOL_SOCKET, socket.SO_SNDBUF) < size + 32:
+                    self.skipTest(f"send buffer too small for a {size}-byte packet")
+                yield rx, tx
+
+        data = bytes(range(256)) * 1024
+        message = data[:100_000]
+        path = self.root / "binary"
+        path.write_bytes(data)
+        for mode in ("--color=auto", "--color=never"):
+            with self.subTest(mode=mode, direction="input"):
+                with channel(len(message)) as (rx, tx):
+                    tx.settimeout(4)
+                    self.assertEqual(tx.send(message), len(message))
+                    tx.shutdown(socket.SHUT_WR)
+                    proc = subprocess.run([BIN, mode], stdin=rx, capture_output=True,
+                                          env=self.env, timeout=4, check=True)
+                    self.assertEqual(proc.stderr, b"")
+                    self.assertTrue(proc.stdout == message, len(proc.stdout))
+            with self.subTest(mode=mode, direction="output"):
+                with channel(64 * 1024) as (rx, tx), subprocess.Popen(
+                        [BIN, mode, path], stdout=tx, env=self.env, stderr=subprocess.PIPE) as proc:
+                    tx.close()
+                    output = bytearray()
+                    deadline = time.monotonic() + 4
+                    try:
+                        while len(output) <= len(data):
+                            rx.settimeout(max(0, deadline - time.monotonic()))
+                            packet = rx.recv(len(data) + 1)
+                            if not packet:
+                                break
+                            output.extend(packet)
+                        self.assertEqual(proc.communicate(timeout=1), (None, b""))
+                        self.assertEqual(proc.returncode, 0)
+                        self.assertTrue(output == data, len(output))
+                    finally:
+                        if proc.poll() is None:
+                            proc.kill()
+
+    def test_shared_device(self):
+        with open(os.devnull, "rb") as source, open(os.devnull, "wb") as sink:
+            proc = subprocess.run([BIN, os.devnull, "-"], env=self.env, stdin=source,
+                                  stdout=sink, stderr=subprocess.PIPE, timeout=4)
+            self.assertEqual((proc.returncode, proc.stderr), (0, b""))
 
     def test_output_error(self):
-        if not Path("/dev/full").exists():
-            self.skipTest("no /dev/full")
-        with open("/dev/full", "wb") as sink:
-            proc = subprocess.run([BIN], input=SAMPLE, stdout=sink, stderr=subprocess.PIPE,
-                                  env=self.env, timeout=4)
-            self.assertEqual(proc.returncode, 1)
-            self.assertTrue(proc.stderr)
+        # A read-only descriptor fails writes even on systems without /dev/full.
+        with open(os.devnull, "rb") as sink:
+            for mode in (COLOR, "--color=auto", "--color=never"):
+                proc = subprocess.run([BIN, mode], input=SAMPLE, stdout=sink, stderr=subprocess.PIPE,
+                                      env=self.env, timeout=4)
+                self.assertEqual(proc.returncode, 1)
+                self.assertTrue(proc.stderr)
 
     def test_pipe_closed(self):
         read_fd, write_fd = os.pipe()
         os.close(read_fd)
         try:
-            p = subprocess.run([BIN], input=b"line\n"*50000, stdout=write_fd,
-                               stderr=subprocess.PIPE, env=self.env, timeout=4)
-            self.assertEqual((p.returncode, p.stderr), (0, b""))
             # EPIPE must stop processing before the next open, preserving
             # an earlier input failure if one occurred.
             os.mkfifo(self.root / "unread")
-            for before in ([], ["missing"]):
-                p = subprocess.run([BIN, COLOR, *before, "-", "unread"], cwd=self.root,
-                                   input=b"\x7f\xff" * 50000, stdout=write_fd,
-                                   stderr=subprocess.PIPE, env=self.env, timeout=4)
-                self.assertEqual((p.returncode, bool(p.stderr)), (len(before), bool(before)))
+            for mode in (COLOR, "--color=auto", "--color=never"):
+                for before in ([], ["missing"]):
+                    p = subprocess.run([BIN, mode, *before, "-", "unread"], cwd=self.root,
+                                       input=b"\x7f\xff" * 50000, stdout=write_fd,
+                                       stderr=subprocess.PIPE, env=self.env, timeout=4)
+                    self.assertEqual((p.returncode, bool(p.stderr)), (len(before), bool(before)))
         finally:
             os.close(write_fd)
 
@@ -353,55 +454,82 @@ class CLI(Fixture):
                 patch = PAIR + b"next file\n" + bad
                 self.assertEqual(self.cli(COLOR, "-l", "diff", data=patch), patch)
 
-    def test_stream_before_eof(self):
-        def probe_output(args, chunks, expect_buffering):
-            with subprocess.Popen([BIN, *args], cwd=self.root, env=self.env, stdin=subprocess.PIPE,
-                                  stdout=subprocess.PIPE, stderr=subprocess.PIPE) as proc:
+    def stream(self, args, steps, *, terminal=False, **env):
+        # Each small write is followed by a read while stdin is still open.
+        if terminal:
+            reader, writer = pty.openpty()
+            tty.setraw(writer)
+        else:
+            reader, writer = os.pipe()
+        try:
+            with subprocess.Popen([BIN, *args], cwd=self.root, env=dict(self.env, **env),
+                                  stdin=subprocess.PIPE, stdout=writer, stderr=subprocess.PIPE) as proc:
                 try:
-                    for chunk in chunks[:-1]:
+                    for chunk, expected in steps:
                         proc.stdin.write(chunk)
                         proc.stdin.flush()
-                        if expect_buffering:
-                            self.assertFalse(select.select([proc.stdout], [], [], 0.03)[0])
-                    proc.stdin.write(chunks[-1])
-                    proc.stdin.flush()
-                    expected = escaped(b"".join(chunks))
-                    seen = b""
-                    while len(seen) < len(expected):
-                        self.assertTrue(select.select([proc.stdout], [], [], 2)[0], args)
-                        part = os.read(proc.stdout.fileno(), 4096)
-                        self.assertTrue(part)
-                        seen += part
-                    self.assertEqual(seen, expected)
-                    self.assertEqual(proc.communicate(b"done\n", timeout=3), (b"done\n", b""))
+                        seen = bytearray()
+                        while len(seen) < len(expected):
+                            self.assertTrue(select.select([reader], [], [], 2)[0], (args, chunk, seen))
+                            seen.extend(os.read(reader, 4096))
+                        self.assertEqual(seen, expected)
+                        if not expected:
+                            self.assertFalse(select.select([reader], [], [], .03)[0], chunk)
+                    self.assertEqual(proc.communicate(timeout=3), (None, b""))
                     self.assertEqual(proc.returncode, 0)
+                    self.assertFalse(select.select([reader], [], [], .1 if terminal else 0)[0])
                 finally:
                     if proc.poll() is None:
                         proc.kill()
+        finally:
+            os.close(reader)
+            os.close(writer)
 
+    def test_stream_before_eof(self):
+        raw = [(bytes([b]), bytes([b])) for b in b"\xf0\r\0\xff\x1b"]
+        for args in [(), ("--color=auto",), ("--color=never", "-l", "diff")]:
+            self.stream(args, raw)
+        self.stream(("--color=never",), raw, terminal=True)
         for chunks in [[b"\x1b[31m123\n"], [b"a\xf0\x9f", b"\x9a\x80\r", b"\n\xe2\x80", b"\xae!"],
                        [b"x\r", b"Z"], [b"x\xe2", b"Z"]]:
-            probe_output((COLOR,), chunks, True)
-        for args in [(), ("--color=never", "-l", "diff")]:
-            probe_output(args, [PAIR], False)
+            self.stream((COLOR,), [(c, b"") for c in chunks[:-1]] +
+                        [(chunks[-1], escaped(b"".join(chunks))), (b"done\n", b"done\n")])
+
+    def test_invalid_before_eof(self):
+        for prefix, bad in [(b"", b"\x80"), (b"", b"\xc0"), (b"", b"\xf5"),
+                            (b"\xe0", b"\x9f"), (b"\xed", b"\xa0"), (b"\xf0", b"\x8f"),
+                            (b"\xf4", b"\x90"), (b"\xf0\x90", b"X")]:
+            with self.subTest(prefix=prefix, bad=bad):
+                self.stream((COLOR, "-l", "diff"), [
+                    (PAIR + prefix, b""), (bad, PAIR + escaped(prefix + bad)),
+                    (PAIR + b"\xe2\x80", PAIR), (b"\xae\r", b"\\u{202E}"), (b"\n", b"\r\n")])
+
+    def test_terminal_controls(self):
+        raw = b"\x1b[2J\0\xff\xc2\x9b\xe2\x80\xae"
+        for env in (dict(NO_COLOR="0"), dict(NO_COLOR=os.fsdecode(b"\xff")), dict(TERM="dumb")):
+            self.stream(("--color=auto", "-l", "diff"),
+                        [(PAIR + b"\r", PAIR), (b"\n" + raw, b"\r\n" + escaped(raw))],
+                        terminal=True, **env)
+        for args in ((), (COLOR,)):
+            self.stream(args, [(raw, escaped(raw))], terminal=True)
 
     def test_unsafe_and_over_limit(self):
         controls = "".join(map(chr, [0x61C, 0x200E, 0x200F, *range(0x202A, 0x202F),
                                      *range(0x2066, 0x206A)])).encode()
         for suffix in (controls, b"\x1b[31m", b"\r", b"\xc2\x9b", b"\xff", b"\0"):
             data = PAIR[:-1] + suffix + b"z\n"
-            for mode in (COLOR, "--color=never"):
-                self.assertEqual(self.cli(mode, data=data), escaped(data))
+            self.assertEqual(self.cli(COLOR, data=data), escaped(data))
+            self.assertEqual(self.cli("--color=never", data=data), data)
         path = self.root / "large.diff"
         for at in (65534, 65535, LIMIT - 1, LIMIT):
             for tail in ("\u202e🍣".encode(), b"\r\n", b"\rX"):
                 raw = PAIR[:-1].ljust(at) + tail + b"\n"
                 path.write_bytes(raw)
                 expected = escaped(raw)
-                self.assertTrue(self.cli("--color=never", path) == expected)
+                self.assertTrue(self.cli("--color=never", path) == raw)
                 if at >= LIMIT - 1:
                     self.assertTrue(self.cli(COLOR, path) == expected)
-                    self.assertTrue(self.cli("--color=never", data=raw) == expected)
+                    self.assertTrue(self.cli("--color=never", data=raw) == raw)
         self.assertFalse(any(self.cache.iterdir()))
 
     def test_budgets(self):
@@ -544,6 +672,13 @@ class Real(Fixture):
         self.assertFalse(any(self.cache.iterdir()))
         self.assertTrue(self.cli(COLOR, "-l", "rust", data=raw) == b"\x1b[2m" + raw + RESET)
 
+    def test_invalid_then_valid(self):
+        (self.root / "ok.rs").write_bytes(SAMPLE)
+        for tail in (b"\xff", b"\xe2\x80", b"\r", b"\xf0\x90\x80"):
+            raw = SAMPLE + tail
+            self.assertEqual(self.cli(COLOR, "-l", "rust", "ok.rs", "-", "ok.rs", data=raw),
+                             HIGHLIGHTED + escaped(raw) + HIGHLIGHTED)
+
     def test_interrupt(self):
         for sig in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP):
             self.signal_analysis(sig)
@@ -684,7 +819,7 @@ class Real(Fixture):
         for raw in [patch, patch.replace(b"\n", b"\r\n"), patch + NOTE,
                     patch.replace(b"x", b"x\x1b[31m"), patch.replace(b"x", b"x\xff")]:
             expected = escaped(raw)
-            self.assertEqual(self.cli("--color=never", data=raw), expected)
+            self.assertEqual(self.cli("--color=never", data=raw), raw)
             out = self.cli(COLOR, "-l", "diff", data=raw)
             self.assertEqual(plain_diff(out), expected)
             self.assertEqual(out.count(b"\r\n"), raw.count(b"\r\n"))

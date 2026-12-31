@@ -1,7 +1,8 @@
 # Usage: bview main.rs  or  diff -u old.rs new.rs | bview -l diff
 # Pass language and file arguments only. PAGER must be a trusted shell command.
 function bview
-    if not test -t 1
+    # A pipe to a pager would lose auto mode's terminal escaping.
+    if not test -t 1; or test -n "$NO_COLOR"; or test "$TERM" = dumb
         command biro $argv
         return $status
     end
@@ -16,14 +17,10 @@ function bview
         return $status
     end
 
-    set -l mode always
-    if test -n "$NO_COLOR"; or test "$TERM" = dumb
-        set mode never
-    end
     if set -q PAGER
-        command biro --color=$mode $argv | command sh -c "$PAGER"
+        command biro --color=always $argv | command sh -c "$PAGER"
     else
-        command biro --color=$mode $argv | command less -R
+        command biro --color=always $argv | command less -R
     end
     set -l codes $pipestatus
     if test $codes[1] -ne 0

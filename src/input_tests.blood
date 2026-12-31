@@ -12,7 +12,7 @@ test "probe one byte past the document limit, then stream with bounded reads" {
         provide { std.sys.Stdio.Capture } {
             let options = Options { explicit: false, files: [], color: .Always, language: "plaintext" }
             let bytes: Vec<u8> = Vec.filled(DOCUMENT_LIMIT, 65)
-            let scratch = Scratch { words: [], escapes: std.bytes.Bytes.new() }
+            let scratch = Scratch { words: [], buffer: std.bytes.Bytes.new() }
             let s = Input { pending: std.bytes.Bytes.from_vec(move bytes), checked: 0, analyzing: true }
             assert read_budget(s) == 1
             assert advance_input(mut s, DOCUMENT_LIMIT, options, .None, mut scratch) ?? false
@@ -46,4 +46,73 @@ test "only the current document's tokens are read from reusable storage" {
         assert words.len() == 42
         assert out.is_empty()
     }
+}
+
+test "copy preserves controls and incomplete bytes across repeated stdin operands" {
+    provide { std.sys.Host } {
+        provide { std.sys.Stdio.Capture } {
+            let buffer = std.bytes.Bytes.new()
+            for b in 0..256 {
+                let bytes: Vec<u8> = [b.to_u8()]
+                std.sys.Stdio.Capture.feed(bytes)
+                assert (copy_stdin(mut buffer, COPY_SIZE) ?? .ReadError) is .Done
+            }
+            let out = std.sys.Stdio.Capture.stdout_bytes()
+            assert out.len() == 256
+            for b in 0..256 { assert out[b] == b.to_u8() }
+        }
+    }
+}
+
+test "view waits for possible scalars, then streams from the first impossible byte through EOF" {
+    provide { std.sys.Host, Kakehashi } {
+        provide { std.sys.Stdio.Capture } {
+            let options = Options { explicit: false, files: [], color: .Always, language: "plaintext" }
+            let scratch = Scratch { words: [], buffer: std.bytes.Bytes.new() }
+            let s = Input { pending: std.bytes.Bytes.new(), checked: 0, analyzing: true }
+            s.pending.push_str("ok")
+            s.pending.push_byte(240)
+            assert advance_input(mut s, 3, options, .None, mut scratch) ?? false
+            assert s.checked == 2 && s.analyzing
+            assert std.sys.Stdio.Capture.stdout_bytes().is_empty()
+            s.pending.push_byte(143)
+            assert advance_input(mut s, 1, options, .None, mut scratch) ?? false
+            assert !s.analyzing && s.pending.is_empty()
+            assert (std.sys.Stdio.Capture.stdout_text() ?? "") == "ok\\xF0\\x8F"
+            s.pending.push_str("a\r")
+            assert advance_input(mut s, 2, options, .None, mut scratch) ?? false
+            assert (std.sys.Stdio.Capture.stdout_text() ?? "") == "ok\\xF0\\x8Fa"
+            s.pending.push_byte(10)
+            s.pending.push_byte(226)
+            assert advance_input(mut s, 2, options, .None, mut scratch) ?? false
+            assert (std.sys.Stdio.Capture.stdout_text() ?? "") == "ok\\xF0\\x8Fa\r\n"
+            assert advance_input(mut s, 0, options, .None, mut scratch) ?? false
+            assert (std.sys.Stdio.Capture.stdout_text() ?? "") == "ok\\xF0\\x8Fa\r\n\\xE2"
+            assert s.pending.is_empty()
+        }
+    }
+}
+
+test "only non-regular files can omit the descriptor identity" {
+    let st = std.sys.Stat { kind: .File, len: 0, modified: std.time.Timestamp { ns: 0 }, inode: 0 }
+    assert (try regular_id(st)) is .Err(std.sys.IoError { kind: .Invalid, .. })
+    st.kind = .Other
+    assert (try regular_id(st)) is .Ok(.None)
+    st.kind = .File
+    st.inode = 1
+    assert (try regular_id(st)) is .Ok(.Some(_))
+}
+
+test "copy write limits distinguish pipes and sockets from other outputs" {
+    let st = std.sys.Stat { kind: .Other, len: 0, modified: std.time.Timestamp { ns: 0 }, inode: 0, mode: 0x1180u16 }
+    let normal: u64 = if std.os.target() is .MacOs { 524288 } else { 262144 }
+    assert copy_write_limit(st) == (if std.os.target() is .Linux { 32768 } else { normal })
+    st.mode = 0xC180u16
+    let unix = std.os.target() is .Linux || std.os.target() is .MacOs
+    assert copy_write_limit(st) == (if unix { 65536 } else { normal })
+    st.mode = 0x2180u16
+    assert copy_write_limit(st) == normal
+    st.kind = .File
+    st.mode = 0x8180u16
+    assert copy_write_limit(st) == normal
 }

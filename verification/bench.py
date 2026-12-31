@@ -34,7 +34,7 @@ def run(label, data, flags, marker=None, path=None, *, pipe_expected=None):
     for _ in range(args.n):
         start = time.perf_counter_ns()
         result = subprocess.run(cmd, input=source, env=env, stdout=target,
-                                stderr=subprocess.PIPE, check=True, timeout=6)
+                                stderr=subprocess.PIPE, check=True)
         times.append((time.perf_counter_ns() - start) / 1e6)
         if pipe_expected is not None and result.stdout != sample.stdout:
             raise RuntimeError(f"pipe bytes changed in {label}")

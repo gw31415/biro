@@ -3,6 +3,7 @@
     python3 verification/speed.py BEFORE AFTER --quick
     python3 verification/speed.py BEFORE AFTER --cases ascii pipe dense -n 21
 
+Escaping workloads use --color=always to exercise the viewer on non-TTY output.
 Color cases need installed Rust, Python and TOML assets. Inherit KAKEHASHI_DATA_DIR
 and isolate configuration and query caches. Preflight writes to regular files,
 timings to /dev/null. Optional pipe feeds stdin from Python. The outpipe
@@ -74,6 +75,7 @@ def fixture(name, root, size_mib=None):
         if name in COLOR:
             markers = {LET: 64} if name == "rust64" else {LET: 32, DEF: 32}
     elif name == "sparse-files":
+        flags = ["--color=always"]
         path = root / "sparse"
         block = b"\x1b" + b"x" * 65535
         path.write_bytes(block)
@@ -140,6 +142,8 @@ def fixture(name, root, size_mib=None):
             ).encode()
             sizes[name] = (16, log, None)
         size, unit, escaped = sizes[name] if name in sizes else irregular(name == "hostile")
+        if escaped is not None:
+            flags = ["--color=always"]
         count = (size_mib or size) * MIB // len(unit)
         data = unit * count
         if name != "pipe":

@@ -12,6 +12,10 @@ make test
 
 `make check` は Blood の型検査と lint、`make test` は Blood の単体試験、Rust の[装飾モジュール単独の試験](../cache/view.rs)、言語資産がなくても実行できる [CLI 試験](cli.py)を行う。装飾範囲の順序と境界、行数と区間の矛盾、改行なしの注記、原文の保持、書記素、制御文字、予算超過、パイプ切断を検査する。着色した差分ではパイプ・端末・通常ファイルを比較し、PTX・CVT の位置と引数、SGR と本文の一致も確認する。
 
+[CLI 試験](cli.py)では実際のパイプと raw モードの疑似端末を使う。標準入力を開いたまま 1 バイトずつ送り、転送時には未完の UTF-8 や CR も即座に届くことを確かめる。閲覧時は不正が確定した時点で先頭から無色で届き、後続の制御文字を可視化すること、無色の端末でも同じ可視化を行うことを調べる。通常ファイルへの転送、入力間の境界、読み取り・書き込みの失敗、パイプ切断後に次の FIFO を開かないことも確認する。
+
+自己追記の試験では子プロセスの `RLIMIT_FSIZE` を 4 KiB、実行時間を 4 秒に制限する。各モードで同じファイル名、ハードリンク、標準入力を試し、前後のファイルだけが追記されて終了値が 1 になることを確認する。入出力がともに `/dev/null` の場合は成功を期待する。
+
 ### 実際の言語資産を使う試験
 
 以下は空のデータ領域を作る例。kakehashi 1.1.0 の CLI を使い、導入から測定まで同じシェルで実行する。
@@ -32,7 +36,7 @@ make bench
 
 `verification/injection.py` は一時的なユーザー設定で Rust の文字列や差分の追加行に Python を注入し、設定とクエリの変更が出力に反映されるかを検査する。`verification/toml.py` は TOML と Lua のパーサが両方ある場合だけ実行する。`#lua-match?` で `lua_` から始まるキーを選び、単一引用符の文字列と三重引用符の複数行文字列（LF、CRLF）について、注入の有無と通常のキーの色を原文と統一差分の両方で照合する。どちらの試験も引数に検証対象の実行ファイルを指定できる。
 
-`make bench` は[単体測定](bench.py)で出力を照合してから、出力先を /dev/null にして起動から終了までを測る。任意の [fish 関数の試験](fish.py)には fish と GNU diff を用意する。
+`make bench` は[単体測定](bench.py)で出力を照合してから、起動から終了までを測る。転送の測定は `--color=never` を使う。出力先は差分のパイプ試験を除き /dev/null とする。任意の [fish 関数の試験](fish.py)には fish と GNU diff を用意する。
 
 ```sh
 python3 -B verification/fish.py
@@ -40,15 +44,22 @@ python3 -B verification/fish.py
 
 ### 基準版との比較
 
-連結、制御文字の可視化、複数ファイルの着色は [dc08753 との比較手順](../research/throughput/README.md)を参照。
+現行版のバイト転送は [cfb6acc との比較](../research/throughput/bytes.md)を参照。
 
-[比較スクリプト](../research/latency/view.py)には異なる実行ファイルを二つ渡す。基準版 `ddff552` と現行版で同じ言語資産を使い、両方に共通する出力形式で測定する。上の言語資産に加え、Linux では GNU time、macOS ではシステムの time を使う。
+### 旧版の比較を再現する場合
+
+[dc08753 との比較](../research/throughput/README.md)は `--color=never` でも制御文字を可視化していた頃の測定。再現には `cfb6acc` 時点の実行ファイルとスクリプトを組み合わせる。
+
+[比較スクリプト](../research/latency/view.py)には異なる実行ファイルを二つ渡す。基準版 `ddff552` と `cfb6acc` で同じ言語資産を使い、両方に共通する出力形式で測定する。上の言語資産に加え、Linux では GNU time、macOS ではシステムの time を使う。
 
 ```sh
 work="$(mktemp -d)"
-git archive ddff552 | tar -x -C "$work"
-make -C "$work" install PREFIX="$work/old"
-python3 -B research/latency/view.py "$work/old/bin/biro" "$PWD/build/bin/biro" -n 21 > "$work/view.json"
+for rev in ddff552 cfb6acc; do
+    mkdir "$work/$rev"
+    git archive "$rev" | tar -x -C "$work/$rev"
+    make -C "$work/$rev" all
+done
+python3 -B "$work/cfb6acc/research/latency/view.py" "$work/ddff552/build/bin/biro" "$work/cfb6acc/build/bin/biro" -n 21 > "$work/view.json"
 ```
 
 各回にプロセスを起動し、実行順を変える。ファイルと標準入力、無色と着色、クエリキャッシュの再利用と空の状態を区別する。OS のページキャッシュは消去しない。パイプで先頭バイトと終了までの時間の中央値・p95 を取り、大きいファイルでは /dev/null への処理量も記録する。最大 RSS は出力を検査する別の実行で測る。無色の `cat` は素通しの参考値とする。端末の描画時間は含まない。

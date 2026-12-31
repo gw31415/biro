@@ -1,10 +1,12 @@
-# 連結と制御文字の可視化にかかる時間
+# 連結と制御文字の可視化にかかる時間（`cfb6acc` 時点）
 
-biro は `--color=never` でも、端末に渡す前に不正な UTF-8 と制御文字を可視化する。処理量を左右するのは、入力の検査にかかる時間と、変換が必要な箇所で何回書き込むかの二つ。たとえば印字可能な 300 B と ESC を繰り返す 16 MiB の入力には、約 5 万 6 千個の ESC がある。基準版 `dc08753` は 256 B 以上の連続した本文を直接書くため、この例では本文と ESC の出力が交互に発生する。
+このページは `dc08753` と `cfb6acc` を比較した記録である。現行版では、出力先が端末以外のときの `auto` と、すべての出力先での `never` が入力バイトをそのまま転送する。[現行版のバイト転送の測定](bytes.md)
+
+当時の biro は `--color=never` でも不正な UTF-8 と制御文字を可視化していた。処理量を左右するのは、入力の検査にかかる時間と、変換が必要な箇所で何回書き込むかの二つ。たとえば印字可能な 300 B と ESC を繰り返す 16 MiB の入力には、約 5 万 6 千個の ESC がある。基準版 `dc08753` は 256 B 以上の連続した本文を直接書くため、この例では本文と ESC の出力が交互に発生する。
 
 ## 実測結果
 
-2026 年 12 月 31 日（UTC）に、基準版 `dc08753` と現行版を同じ入力で交互に実行した。各欄は起動から終了までの実時間の中央値（基準版 → 現行版、ms）。合成入力を使い、各条件 31 組を測った。[全条件の中央値と p90](results.csv)
+2026 年 12 月 31 日（UTC）に、基準版 `dc08753` と `cfb6acc` を同じ入力で交互に実行した。各欄は起動から終了までの実時間の中央値（基準版 → `cfb6acc`、ms）。合成入力を使い、各条件 31 組を測った。[全条件の中央値と p90](results.csv)
 
 - Linux は Intel Xeon Platinum 8573C、Debian 13（x86-64、4 CPU 相当）、Blood 0.0.28、Rust 1.98.0。
 - macOS は Apple M3、macOS 27.3（arm64）、Blood 0.0.23、Rust 1.100.1。
@@ -66,19 +68,22 @@ Linux で 32 B のベクトルを一度に四つ調べる試作では、通常�
 
 ## 再現手順
 
-[ビルド環境と試験用の言語資産](../../verification/RESULTS.md)を用意し、同じシェルでリポジトリ直下から実行する。着色の比較には Rust、Python、diff、TOML を使う。Linux では `speed.py` の実行コマンドの先頭に `taskset -c 2,3`、`yespipe.py` の実行コマンドの先頭に `taskset -c 0,1,2,3` を付けた。
+[ビルド環境と試験用の言語資産](../../verification/RESULTS.md)を用意し、同じシェルでリポジトリ直下から実行する。以下の測定には `cfb6acc` のソースとスクリプトを使う。後続のコマンドも展開先の `$view` で実行する。着色の比較には Rust、Python、diff、TOML を使う。Linux では `speed.py` の実行コマンドの先頭に `taskset -c 2,3`、`yespipe.py` の実行コマンドの先頭に `taskset -c 0,1,2,3` を付けた。
 
 ```sh
 base="$(mktemp -d)"
+view="$(mktemp -d)"
+git archive cfb6acc | tar -x -C "$view"
 git archive dc08753 | tar -x -C "$base"
 make -C "$base" all
+cd "$view"
 make all
 python3 -B verification/speed.py "$base/build/bin/biro" build/bin/biro \
     --cases plain color pipe outpipe small-out rare sparse-files ansi \
     short-sgr short-runs short-lines short-unicode short-gaps jp-crlf -n 31
 ```
 
-[測定スクリプト](../../verification/speed.py)は計測前に両版の出力を照合し、着色例ではキーワードなどに実際に色が付いたことも検査する。各回にプロセスを起動し、組ごとに実行順を入れ替える。スクリプトは中央値と第 90 百分位（p90）を ms で出力する。処理量は変換前の入力サイズを中央値で割った値（MiB/s）。
+当時の `verification/speed.py` は計測前に両版の出力を照合し、着色例ではキーワードなどに実際に色が付いたことも検査する。各回にプロセスを起動し、組ごとに実行順を入れ替える。スクリプトは中央値と第 90 百分位（p90）を ms で出力する。処理量は変換前の入力サイズを中央値で割った値（MiB/s）。
 
 通常の出力先は `/dev/null`。`pipe` は Python から標準入力に送り、`outpipe` はファイルを読み込ませて標準出力のパイプを Python で読み切る。どちらも転送時間を含む。言語資産を使わずに可視化だけを比較するには `--cases plain`、短時間で確認するには `-n 31` を `--quick`（3 組）に変更する。
 
@@ -123,4 +128,4 @@ python3 -B research/throughput/yespipe.py "$base/build/bin/biro" build/bin/biro 
 
 [yespipe.py](yespipe.py) は OS 付属の `yes` から `head -c 67108864` で 64 MiB を取り出し、無色の biro または OS 付属の `cat` を通して `wc -c` で数える。`--file` を付けると、同じ大きさの `y` と改行の繰り返しを一時ファイルから読む条件も測る。
 
-基準版、現行版、`cat` を各 1 回試した後、順番をずらして 41 組測る。毎回、出力のバイト数と全プロセスの終了状態を確認する。`head` が入力を閉じると `yes` は SIGPIPE で終了する。時間にはパイプライン全体の起動、転送、集計、終了を含む。`--mib` で入力の大きさ、`-n` で組数、`--timeout` で 1 回の制限時間（既定 20 秒）を変更できる。
+基準版、`cfb6acc`、`cat` を各 1 回試した後、順番をずらして 41 組測る。毎回、出力のバイト数と全プロセスの終了状態を確認する。`head` が入力を閉じると `yes` は SIGPIPE で終了する。時間にはパイプライン全体の起動、転送、集計、終了を含む。`--mib` で入力の大きさ、`-n` で組数、`--timeout` で 1 回の制限時間（既定 20 秒）を変更できる。

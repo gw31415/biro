@@ -19,10 +19,14 @@ def utility(name):
 
 
 def pipeline(commands, size, timeout):
+    def expired(*_):
+        raise sp.TimeoutExpired(commands, timeout)
+
     children = []
     source = sp.DEVNULL
     env = dict(os.environ, LC_ALL="C")
     with tempfile.TemporaryFile() as errors:
+        previous = signal.signal(signal.SIGALRM, expired)
         try:
             start = time.perf_counter()
             deadline = start + timeout
@@ -32,9 +36,15 @@ def pipeline(commands, size, timeout):
                 if source != sp.DEVNULL:
                     source.close()
                 source = proc.stdout
-            output, _ = proc.communicate(timeout=max(0, deadline - time.perf_counter()))
+            # Arm only after every child is registered for cleanup. A single
+            # POSIX timer lets waitpid block without CPython's polling sleeps.
+            remaining = deadline - time.perf_counter()
+            if remaining <= 0:
+                expired()
+            signal.setitimer(signal.ITIMER_REAL, remaining)
+            output, _ = proc.communicate()
             for child in reversed(children[:-1]):
-                child.wait(timeout=max(0, deadline - time.perf_counter()))
+                child.wait()
             elapsed = time.perf_counter() - start
             codes = [p.returncode for p in children]
             errors.seek(0)
@@ -45,6 +55,8 @@ def pipeline(commands, size, timeout):
                 raise RuntimeError((commands, codes, diagnostics, output))
             return elapsed * 1000
         finally:
+            signal.setitimer(signal.ITIMER_REAL, 0)
+            signal.signal(signal.SIGALRM, previous)
             for child in children:
                 child.stdout.close()
                 if child.poll() is None:

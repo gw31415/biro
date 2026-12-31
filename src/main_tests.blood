@@ -43,22 +43,22 @@ test "reject invalid IDs, repeated options, and mixed help" {
 
 test "explicit color takes precedence over TTY and environment" {
     provide { std.sys.Env.Test, std.sys.Stdio.Capture } {
-        assert !use_color(.Auto)
-        assert use_color(.Always)
+        assert output_mode(.Auto) is .CopyBytes
+        assert output_mode(.Always) is .ColorView
         std.sys.Stdio.Capture.set_tty(true)
-        assert use_color(.Auto)
-        assert !use_color(.Never)
+        assert output_mode(.Auto) is .ColorView
+        assert output_mode(.Never) is .CopyBytes
         std.sys.Env.Test.set("NO_COLOR", "")
-        assert use_color(.Auto)
+        assert output_mode(.Auto) is .ColorView
         std.sys.Env.Test.set("TERM", "dumb")
-        assert !use_color(.Auto)
+        assert output_mode(.Auto) is .PlainView
         std.sys.Env.Test.set("TERM", "xterm")
         let bytes: Vec<u8> = [255]
         let _ = try std.sys.Env.Test.set_bytes("NO_COLOR", bytes)
-        assert !use_color(.Auto)
+        assert output_mode(.Auto) is .PlainView
         std.sys.Env.Test.set("NO_COLOR", "0")
-        assert !use_color(.Auto)
-        assert use_color(.Always)
+        assert output_mode(.Auto) is .PlainView
+        assert output_mode(.Always) is .ColorView
     }
 }
 
