@@ -29,6 +29,9 @@ mod filter;
 mod install;
 mod language;
 mod palette;
+mod preferences;
+#[path = "lsp/settings.rs"]
+mod settings;
 mod text;
 mod view;
 
@@ -42,8 +45,6 @@ const BUDGET: std::time::Duration = std::time::Duration::from_secs(3);
 const MAX_INPUT: usize = 1 << 20;
 const MAX_LOADS: usize = 32;
 const MAX_LINES: usize = 65536;
-const COLOR: u64 = 1 << 16;
-const EXPLICIT: u64 = 1 << 17;
 type Result<T> = std::result::Result<T, ()>;
 
 fn check_events(events: &[LanguageEvent]) -> Result<()> {
@@ -61,19 +62,6 @@ fn check_events(events: &[LanguageEvent]) -> Result<()> {
     Ok(())
 }
 
-// Use only the platform data directory or the user's absolute override.
-// No settings discovery, environment expansion, installer, or server bridge.
-fn data_directory() -> Option<String> {
-    let dir = match std::env::var_os("KAKEHASHI_DATA_DIR") {
-        Some(path) => std::path::PathBuf::from(path),
-        None => install::default_data_dir()?,
-    };
-    if !dir.is_absolute() {
-        return None;
-    }
-    dir.into_os_string().into_string().ok()
-}
-
 fn virtual_uri(name: &str) -> Result<url::Url> {
     let mut uri = url::Url::parse("file:///virtual").map_err(|_| ())?;
     uri.path_segments_mut().map_err(|_| ())?.push(name);
@@ -88,20 +76,15 @@ struct Engine {
 }
 
 impl Engine {
-    fn new(dir: String) -> Result<Self> {
-        let settings = config::WorkspaceSettings {
-            auto_install: false,
-            search_paths: vec![dir],
-            ..Default::default()
-        };
-        let languages = Arc::new(LanguageCoordinator::new());
-        check_events(&languages.load_settings(&settings).events)?;
-        Ok(Self {
+    fn new(settings: config::WorkspaceSettings) -> Self {
+        let mut languages = LanguageCoordinator::new();
+        languages.configure_once(settings);
+        Self {
             pool: languages.create_document_parser_pool(),
-            languages,
+            languages: Arc::new(languages),
             sides: HashMap::new(),
             tokens_left: MAX_INPUT,
-        })
+        }
     }
 
     fn candidate(&mut self, key: usize, name: &str, text: &str) -> Result<Option<String>> {
@@ -118,6 +101,7 @@ impl Engine {
         &mut self,
         id: String,
         source: &str,
+        outer_diff: bool,
         palette: &Palette,
         cancel: &cancel::CancelToken,
     ) -> Result<Vec<Span>> {
@@ -128,16 +112,27 @@ impl Engine {
         // to a different grammar left loaded by a previously visited hunk.
         let load = self.languages.ensure_language_loaded(&id);
         check_events(&load.events)?;
-        if self.exceeded() || cancel.is_cancelled() {
+        if self.failed() || cancel.is_cancelled() {
             return Err(());
         }
         // Missing parsers and queries are normal. Failed dynamic linking or
         // a wholly unusable installed query is an error. Retain partial queries.
-        let Some(query) = load
-            .success
-            .then(|| self.languages.highlight_query(&id))
-            .flatten()
-        else {
+        // The outer diff already has its own marker styles. Run only its injection
+        // queries. An injection-only host also works without highlights.scm.
+        let highlight = self.languages.highlight_query(&id).filter(|_| !outer_diff);
+        let query = if let Some(query) = highlight {
+            query
+        } else if load.success && self.languages.injection_query(&id).is_some() {
+            let language = self
+                .languages
+                .language_registry_for_parallel()
+                .get(&id)
+                .ok_or(())?;
+            Arc::new(tree_sitter::Query::new(&language, "").map_err(|_| ())?)
+        } else {
+            if outer_diff {
+                return Ok(Vec::new());
+            }
             for event in &load.events {
                 if let LanguageEvent::Log { level, .. } = event {
                     match level {
@@ -167,7 +162,7 @@ impl Engine {
             Some(cancel.clone()),
         ))
         .ok_or(())?;
-        if self.exceeded() || cancel.is_cancelled() {
+        if self.failed() || cancel.is_cancelled() {
             return Err(());
         }
         // The engine also returns None for a valid empty token stream.
@@ -181,11 +176,13 @@ impl Engine {
         decode(source, &tokens.data, palette)
     }
 
-    fn exceeded(&self) -> bool {
-        self.languages
-            .loads
-            .load(std::sync::atomic::Ordering::Relaxed)
-            > MAX_LOADS
+    fn failed(&self) -> bool {
+        preferences::failed()
+            || self
+                .languages
+                .loads
+                .load(std::sync::atomic::Ordering::Relaxed)
+                > MAX_LOADS
     }
 }
 
@@ -237,25 +234,6 @@ fn decode(text: &str, tokens: &[SemanticToken], palette: &Palette) -> Result<Vec
     Ok(spans)
 }
 
-fn columns(requested: u16) -> Result<usize> {
-    let width = match requested {
-        0..=4096 => requested,
-        u16::MAX => {
-            // SAFETY: TIOCGWINSZ writes a winsize to the supplied pointer.
-            let mut size: libc::winsize = unsafe { std::mem::zeroed() };
-            unsafe {
-                if libc::isatty(1) == 1 && libc::ioctl(1, libc::TIOCGWINSZ, &mut size) == 0 {
-                    size.ws_col.min(4096)
-                } else {
-                    0
-                }
-            }
-        }
-        _ => return Err(()),
-    };
-    Ok(if width < 20 { 0 } else { width as usize })
-}
-
 fn plan(
     lang: &str,
     name: &str,
@@ -263,54 +241,50 @@ fn plan(
     mode: u64,
     cancel: &cancel::CancelToken,
 ) -> Result<Vec<[u32; 3]>> {
-    let requested = mode as u16;
-    let width = columns(requested)?;
-    let color = mode & COLOR != 0;
-    let explicit = mode & EXPLICIT != 0;
-    if mode >> 18 != 0 || (requested != 0 && explicit && lang != "diff") {
+    if mode > 1 {
         return Err(());
     }
-    if (!color && width == 0) || text.is_empty() {
+    if text.is_empty() || (mode == 1 && lang == "plaintext") {
         return Ok(Vec::new());
     }
     if text.lines().take(MAX_LINES + 1).count() > MAX_LINES {
         return Err(());
     }
-    if !color {
-        return view::diff(
-            text,
-            width,
-            false,
-            [0; 2],
-            |_, _, _| Err(()),
-            || cancel.is_cancelled(),
-        );
-    }
     let palette = Palette::load();
-    let mut engine = data_directory().map(Engine::new).transpose()?;
-    if requested == 0 {
-        let engine = engine.as_mut().ok_or(())?;
-        let id = if explicit {
-            if lang == "plaintext" {
-                return Ok(Vec::new());
-            }
-            lang.to_owned()
-        } else {
-            let Some(id) = engine.candidate(usize::MAX, name, text)? else {
-                return Ok(Vec::new());
-            };
-            id
+    let mut engine = preferences::load().map(Engine::new);
+    let id = if mode == 1 {
+        lang.to_owned()
+    } else {
+        let Some(id) = engine
+            .as_mut()
+            .ok_or(())?
+            .candidate(usize::MAX, name, text)?
+        else {
+            return Ok(Vec::new());
         };
-        if id != "diff" {
-            let spans = engine.analyze(id, text, &palette, cancel)?;
-            return view::ordinary(text, &spans);
-        }
+        id
+    };
+    // Keep the selected language for its own injection queries, even when
+    // the grammar underneath it needs patch validation and side projection.
+    let patch = id == "diff"
+        || engine
+            .as_ref()
+            .is_some_and(|e| e.languages.derives_from_diff(&id));
+    if !patch {
+        let spans = engine
+            .as_mut()
+            .ok_or(())?
+            .analyze(id, text, false, &palette, cancel)?;
+        return view::ordinary(text, &spans);
     }
+    let host = match &mut engine {
+        Some(engine) => engine.analyze(id, text, true, &palette, cancel)?,
+        None => Vec::new(),
+    };
     view::diff(
         text,
-        width,
-        true,
         palette.signs,
+        &host,
         |key, name, fragment| {
             let Some(engine) = &mut engine else {
                 return Ok(Vec::new());
@@ -321,15 +295,14 @@ fn plan(
             let Some(id) = engine.candidate(key, name, fragment)? else {
                 return Ok(Vec::new());
             };
-            engine.analyze(id, fragment, &palette, cancel)
+            engine.analyze(id, fragment, false, &palette, cancel)
         },
         || cancel.is_cancelled(),
     )
 }
 
-/// A display plan of (source start, byte length, style) triples. The three
-/// highest start values stand for spaces, LF, and '|', respectively. Returns
-/// words written, zero for plain input, or -1 for a failed document.
+/// Sorted, disjoint (source start, byte length, style) triples.
+/// Returns words written, zero for plain input, or -1 for a failed document.
 ///
 /// # Safety
 /// Inputs must be readable and immutable for this synchronous call. Output
@@ -350,6 +323,7 @@ pub unsafe extern "C" fn biro_tokens(
     let previous = std::panic::take_hook();
     std::panic::set_hook(Box::new(|_| {}));
     let result = std::panic::catch_unwind(|| -> Result<i64> {
+        preferences::begin();
         let cancel = cancel::CancelToken::default();
         let string = |ptr: *const u8, len: u64| {
             if ptr.is_null() || len > MAX_INPUT as u64 {

@@ -172,19 +172,14 @@ fn compare(
     Ok(100 - distance * 100 / count + common * 100 / bytes)
 }
 
-fn align(
-    source: &str,
-    rows: &mut [Line],
-    mid: usize,
-    budget: &mut usize,
-    color: bool,
-) -> Result<(), ()> {
-    if mid == 0 || mid == rows.len() || mid.max(rows.len() - mid) > MAX_ROWS {
+fn align(source: &str, old: &mut [Line], new: &mut [Line], budget: &mut usize) -> Result<(), ()> {
+    let (m, n) = (old.len(), new.len());
+    if m == 0 || n == 0 || m.max(n) > MAX_ROWS {
         return Ok(());
     }
     let mut words = Vec::new();
-    words.try_reserve_exact(rows.len()).map_err(|_| ())?;
-    for row in rows.iter() {
+    words.try_reserve_exact(m + n).map_err(|_| ())?;
+    for row in old.iter().chain(new.iter()) {
         let Some(tokens) = tokens(source, row)? else {
             return Ok(());
         };
@@ -198,54 +193,43 @@ fn align(
             .map(|w| 1 + w.iter().map(|t| 1 + t.text.len()).sum::<usize>())
             .sum::<usize>()
     };
-    let work = (2 * cost(&words[..mid])).saturating_mul(cost(&words[mid..]));
+    let work = (2 * cost(&words[..m])).saturating_mul(cost(&words[m..]));
     if work > *budget {
         *budget = 0;
         return Ok(());
     }
     *budget -= work;
-    let (m, n) = (mid, rows.len() - mid);
     let mut dp: Vec<usize> = zeros((m + 1) * (n + 1))?;
     let mut paired: Vec<bool> = zeros(dp.len())?;
     for i in 0..m {
         for j in 0..n {
             let k = (i + 1) * (n + 1) + j + 1;
-            // A note after the final insertion must follow that row
-            // immediately, even when later deletions have no match.
-            let score = if rows[mid + j].eof && i + 1 < m {
-                0
-            } else {
-                compare(&words[i], &words[mid + j], None)?
-            };
+            let score = compare(&words[i], &words[m + j], None)?;
             let best = dp[k - 1].max(dp[k - n - 1]);
             let both = dp[k - n - 2] + score;
             paired[k] = score > 0 && both >= best;
             dp[k] = best.max(both);
         }
     }
-    let (old, new) = rows.split_at_mut(mid);
     let (mut i, mut j) = (m, n);
     while i > 0 && j > 0 {
         let k = i * (n + 1) + j;
         if paired[k] {
             i -= 1;
             j -= 1;
-            old[i].partner = Some(j);
-            if color {
-                old[i]
-                    .marks
-                    .try_reserve_exact(words[i].len())
-                    .map_err(|_| ())?;
-                new[j]
-                    .marks
-                    .try_reserve_exact(words[mid + j].len())
-                    .map_err(|_| ())?;
-                compare(
-                    &words[i],
-                    &words[mid + j],
-                    Some((&mut old[i].marks, &mut new[j].marks)),
-                )?;
-            }
+            old[i]
+                .marks
+                .try_reserve_exact(words[i].len())
+                .map_err(|_| ())?;
+            new[j]
+                .marks
+                .try_reserve_exact(words[m + j].len())
+                .map_err(|_| ())?;
+            compare(
+                &words[i],
+                &words[m + j],
+                Some((&mut old[i].marks, &mut new[j].marks)),
+            )?;
         } else if dp[k - 1] >= dp[k - n - 1] {
             j -= 1
         } else {
@@ -255,12 +239,7 @@ fn align(
     Ok(())
 }
 
-pub(super) fn runs(
-    source: &str,
-    rows: &mut [Line],
-    color: bool,
-    expired: &impl Fn() -> bool,
-) -> Result<(), ()> {
+pub(super) fn runs(source: &str, rows: &mut [Line], expired: &impl Fn() -> bool) -> Result<(), ()> {
     let mut work = WORK;
     let mut i = 0;
     while i < rows.len() && work > 0 {
@@ -275,11 +254,21 @@ pub(super) fn runs(
         while i < rows.len() && rows[i].kind == Delete {
             i += 1
         }
-        let mid = i;
+        let end = i;
+        // Only a validated EOF note can separate the runs. Never skip a
+        // header or context line, even when the next hunk starts with +.
+        i += usize::from(rows[end - 1].eof);
+        let added = i;
         while i < rows.len() && rows[i].kind == Add {
             i += 1
         }
-        align(source, &mut rows[first..i], mid - first, &mut work, color)?;
+        let (before, after) = rows.split_at_mut(added);
+        align(
+            source,
+            &mut before[first..end],
+            &mut after[..i - added],
+            &mut work,
+        )?;
     }
     Ok(())
 }

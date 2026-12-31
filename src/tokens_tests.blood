@@ -1,65 +1,44 @@
 namespace biro
 
-test "mode and allocation caps match the native ABI" {
+test "only explicit languages set the native mode" {
     let ordinary = parse_words([])
     assert ordinary.is_some()
-    if ordinary is .Some(opts) { assert mode(opts, true) == 65536 }
-    let side = parse_words(["-l", "diff", "-y"])
-    assert side.is_some()
-    if side is .Some(opts) { assert mode(opts, false) == 196607 }
-    assert capacity(10, false) == 222
-    assert capacity(10, true) == 312
-    assert capacity(DOCUMENT_LIMIT, true) == 3 * DOCUMENT_LIMIT
+    if ordinary is .Some(opts) { assert mode(opts) == 0 }
+    let explicit = parse_words(["-l", "plaintext"])
+    assert explicit.is_some()
+    if explicit is .Some(opts) { assert mode(opts) == 1 }
 }
 
 test "fixed SGR parameters, theme indices, RGB, reset and underline" {
     let words: Vec<u32> = [
         0,1,0x01000005, 1,1,0x05000004, 2,1,0x08000000,
-        3,1,0x210000FF, 4,1,0x3601FF80, 5,1,0x20000000, 6,1,0,
+        3,1,0x210000FF, 4,1,0x3601FF80, 5,1,0x20000000,
     ]
     let expected = "\x1b[35ma\x1b[0m\x1b[1;34mb\x1b[0m\x1b[2mc\x1b[0m\x1b[4;38;5;255md\x1b[0m\x1b[1;3;4;38;2;1;255;128me\x1b[0m\x1b[4mf\x1b[0m!"
     let text = "abcdef!"
-    assert output_size(text, words, false, false).is_none()
-    assert (output_size(text, words, false, true) ?? 0) == expected.len()
+    assert (output_size(text, words) ?? 0) == expected.len()
     let out = std.bytes.Bytes.new()
     render(text, words, mut out)
     assert (out.to_str() ?? "") == expected
 }
 
-test "malformed lengths, gaps, surrogate bytes, CRLF splits and unknown style bits reject the whole plan" {
-    let cases: Vec<Vec<u32>> = [
-        [], [0], [0,6,0,0], [0,0,0], [0,5,0,5,1,0], [0,2,0,2,4,0],
-        [0,4,0], [4,2,0], [0,4,0,3,3,0], [0,4,0,4,3,0], [0,6,1],
-        [0,6,0x40000000], [0,6,0x01000100], [0,6,0x03000000], [0,6,0xFFFFFFFF],
-        [SPACES,1,0], [0,6,0,NEWLINE,1,0],
-    ]
-    for words in cases { assert output_size("🚀\r\n", words, false, true).is_none() }
+test "preserve leading, intervening and trailing source including CRLF and tabs" {
+    let text = "🚀a\r\n\tb!"
+    let words: Vec<u32> = [4,1,0x01000007, 8,1,0x01000008]
+    let expected = "🚀\x1b[37ma\x1b[0m\r\n\t\x1b[38;5;8mb\x1b[0m!"
+    assert (output_size(text, words) ?? 0) == expected.len()
+    let out = std.bytes.Bytes.new()
+    render(text, words, mut out)
+    assert (out.to_str() ?? "") == expected
 }
 
-test "split rows allow repeated context on separate sides only and cap padding" {
-    let words: Vec<u32> = [0,1,0, SPACES,2,0, DIVIDER,1,0, 0,1,0, NEWLINE,1,0]
-    assert (output_size("a", words, true, false) ?? 0) == 6
-    let out = std.bytes.Bytes.new()
-    render("a", words, mut out)
-    assert (out.to_str() ?? "") == "a  |a\n"
+test "reject incomplete triples, overlaps, reordered ranges, split scalars or CRLF and bad styles" {
+    let s: u32 = 0x20000000
     let cases: Vec<Vec<u32>> = [
-        [0,1,0,0,1,0,NEWLINE,1,0], [DIVIDER,1,0,DIVIDER,1,0,NEWLINE,1,0],
-        [SPACES,16777216,0,NEWLINE,1,0], [NEWLINE,2,0], [SPACES,1,1,NEWLINE,1,0],
-        [DIVIDER,2,0,NEWLINE,1,0], [1,1,0,NEWLINE,1,0],
+        [0], [0,6,s,0], [0,0,s], [0,5,s], [0,2,s], [2,2,s], [5,1,s],
+        [0,4,s,0,4,s], [0,6,s,4,2,s], [4,2,s,0,4,s], [0,4,s,4,3,s],
+        [0,6,0], [0,6,1], [0,6,0x40000000], [0,6,0x01000100],
+        [0,6,0x03000000], [0,6,0xFFFFFFFF], [0xFFFFFFFF,1,s], [4,0xFFFFFFFF,s],
     ]
-    for plan in cases { assert output_size("a\t", plan, true, true).is_none() }
-}
-
-test "only expanded spaces can carry a generated style and its cost counts" {
-    let runs: Vec<u32> = [SPACES,2,0x20000000, NEWLINE,1,0]
-    assert output_size("a", runs, true, false).is_none()
-    assert (output_size("a", runs, true, true) ?? 0) == 11
-    let out = std.bytes.Bytes.new()
-    render("a", runs, mut out)
-    assert (out.to_str() ?? "") == "\x1b[4m  \x1b[0m\n"
-    let bad: Vec<Vec<u32>> = [
-        [SPACES,16777212,0x20000000, NEWLINE,1,0],
-        [NEWLINE,1,0x20000000], [DIVIDER,1,0x20000000, NEWLINE,1,0],
-    ]
-    for plan in bad { assert output_size("a", plan, true, true).is_none() }
+    for words in cases { assert output_size("🚀\r\n", words).is_none() }
 }

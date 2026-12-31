@@ -62,27 +62,10 @@ test "explicit color takes precedence over TTY and environment" {
     }
 }
 
-test "side-by-side flags validate the whole invocation" {
-    let cases: Vec<Vec<str>> = [["-y"], ["-l", "diff", "--side-by-side"]]
-    for args in cases {
-        let o = parse_words(args)
-        assert o.is_some()
-        if o is .Some(opts) { assert opts.width == AUTO_WIDTH }
+test "reject removed display options unless passed as filenames" {
+    for arg in ["-y", "--side-by-side", "-W", "-W20", "--width", "--width=20"] {
+        assert parse_words([arg.clone()]).is_none()
+        assert parse_words(["--", arg.clone()]).is_some()
     }
-    let cases: Vec<Vec<str>> = [["-y","-W20"], ["--width=20","-y"], ["--width","0020","-y"], ["-W","20","-y"]]
-    for args in cases {
-        let o = parse_words(args)
-        assert o.is_some()
-        if o is .Some(opts) { assert opts.width == 20 }
-    }
-    for value in ["1","19","20","4096"] {
-        assert parse_words(["-y","-W",value.clone()]).is_some()
-    }
-    for value in ["","-1","+2","0","4097","123456789012345678901","１","10 "] {
-        assert parse_words(["-y","-W",value.clone()]).is_none()
-    }
-    let cases: Vec<Vec<str>> = [["-W20"], ["-y","-l","plaintext"], ["-y","-W"], ["-y","-y"], ["-y","-W1","--width=1"]]
-    for args in cases {
-        assert parse_words(args).is_none()
-    }
+    assert parse_words(["-y", "-W", "20"]).is_none()
 }

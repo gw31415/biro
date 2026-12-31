@@ -1,4 +1,4 @@
-"""Compare installed biro CLIs with the same KAKEHASHI_DATA_DIR (Rust and Diff).
+"""Compare 4053694 and annotation-only biro CLIs with the same KAKEHASHI_DATA_DIR (Rust and Diff).
 
 JSON on stdout. Each timed command starts a fresh process. "new" means an
 empty query cache, with no attempt to clear OS caches. Peak RSS comes from
@@ -19,32 +19,20 @@ import sys
 import tempfile
 from time import perf_counter_ns
 
-from ffi import CASES, PATCH, SGR, digest, records
+from ffi import CASES, SGR, digest, records
 
 MIB = 1 << 20
-PATCH_BYTES = PATCH.encode()
 
 
 def workloads():
     for label, flags, data, markers in CASES:
         if label not in ("plain", "rust", "diff-auto", "diff-1000"):
             continue
-        yield label, flags, data, markers, data
-        if label.startswith("diff"):
-            header = data.splitlines(keepends=True)[:3]
-            body = data.splitlines()[3:]
-            if data == PATCH_BYTES:
-                start, old, new, end = body
-                rows = [(start, start), (old, new), (end, end)]
-            else:
-                rows = [(b"", line) for line in body]
-            split = b"".join(header) + b"".join(a.ljust(59) + b"| " + b + b"\n" for a, b in rows)
-            for tokens in ([], markers):
-                yield label + "-split", ["-y", "-W120"], data, tokens, split
+        yield label, flags, data, markers
     for label, line in [("ascii", b"hello world\n"), ("jp", "日本語abcd\n".encode())]:
         data = line * (8 * MIB // len(line))
         data += b"x" * (8 * MIB - len(data))
-        yield label, [], data, [], data
+        yield label, [], data, []
 
 
 def peak(timer, cmd, source, env):
@@ -104,10 +92,9 @@ def summary(samples):
 
 
 def measure(args, case, state, mode, rng, writer, root):
-    label, flags, data, markers, plain = case
-    split = "-y" in flags
-    variants = ["current"] if split else ["old", "current"]
-    if not markers and not split:
+    label, flags, data, markers = case
+    variants = ["old", "current"]
+    if not markers:
         variants.append("cat")
     flags = ["--color=always" if markers else "--color=never", *flags]
     source = data if mode == "stdin" else None
@@ -135,7 +122,7 @@ def measure(args, case, state, mode, rng, writer, root):
                     subprocess.run(cmd, input=source, capture_output=True, check=True, env=env, timeout=20)
                     primed[name] = records(home)
                 out, rss[name] = peak(args.time, cmd, source, env)
-                if ((SGR.sub(b"", out) if markers else out) != plain or
+                if ((SGR.sub(b"", out) if markers else out) != data or
                         any(token not in out for token in markers)):
                     raise RuntimeError((label, state, name, out[:200]))
                 expected[name] = out

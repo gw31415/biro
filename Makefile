@@ -26,6 +26,8 @@ test: all
 
 integration: all
 	$(PYTHON) -B verification/cli.py --real
+	$(PYTHON) -B verification/injection.py
+	$(PYTHON) -B verification/toml.py
 	$(PYTHON) -B verification/cache.py $(BIN)
 
 bench: all

@@ -16,10 +16,9 @@ REV = "6779bd5d362ad819315d0eac71042ceb931e1839"
 CRATE = "tree-sitter-0.27.2"
 DIGEST = "37b2bed8f39a73439f3b0b7ed8f452be5d2911b5e9da69d352ef113bb7448fb8"
 
-# The standalone layout tests and the static library use identical Unicode data.
+# The standalone view tests and the static library use identical Unicode data.
 UNICODE = {
     "unicode-segmentation": ("1.14.0", "8d309bcbf7a8c8c9b320728bfe9b8c49c0f177e26fd5bff47528db4cb7df8ddc"),
-    "unicode-width": ("0.2.3", "ca718471876992059f251e33aafc334346ada08042b7661dd1fe313a9bced557"),
 }
 VIEW_DEPS = "".join(f'{name} = "={version}"\n' for name, (version, _) in UNICODE.items())
 VIEW_LOCK = "".join(
@@ -32,7 +31,7 @@ VIEW_LOCK = "".join(
 
 def test_view(stage):
     # Exercise just the display module without enabling kakehashi's tests or
-    # fetching dev-dependencies. The regular build already fetched both crates.
+    # fetching dev-dependencies. The regular build already fetched the crate.
     package = 'name = "biro-view-tests"\nversion = "0.0.0"\n'
     path = os.path.relpath(HERE/"view.rs", stage)
     (stage/"Cargo.toml").write_text(
@@ -97,7 +96,7 @@ def prepare(stage):
     with tarfile.open(crate) as tar:
         tar.extractall(stage, filter="data")
     (stage / CRATE).rename(tree)
-    for name in ("native.rs", "filter.rs", "palette.rs", "view.rs", "pair.rs", "patch.rs"):
+    for name in ("native.rs", "preferences.rs", "filter.rs", "palette.rs", "view.rs", "pair.rs", "patch.rs"):
         shutil.copyfile(HERE/name, source/"src"/name)
     # Compile only detection metadata into the CLI and prefilter impossible
     # first-line matches. Preserve kakehashi's syntax priority and real regexes.
@@ -129,17 +128,105 @@ def prepare(stage):
     replace(heuristic, "LazyLock::new(two_face::syntax::extra_newlines)",
             'LazyLock::new(|| syntect::dumps::from_uncompressed_data('
             'include_bytes!(concat!(env!("OUT_DIR"), "/syntax.bin"))).expect("validated syntax metadata"))')
-    # Include dynamic injections in the same per-document load budget.
+    # The upstream startup reader uses O_NONBLOCK, fstat and a size cap.
+    # Apply the same ownership checks as for the palette to all TOML layers.
+    settings = source/"src/lsp/settings.rs"
+    replace(settings, "if !metadata.is_file() {", "if !crate::preferences::trusted(&metadata) {")
+    replace(settings, "options.custom_flags(nix::libc::O_NONBLOCK);",
+            "options.custom_flags(libc::O_NONBLOCK | libc::O_NOCTTY);")
+    queries = source/"src/language/query_loader.rs"
+    for arg in ("path", "&normalized_path"):
+        replace(queries, f"fs::read_to_string({arg})", f"crate::preferences::read_query({arg})")
+    replace(source/"src/language/loader.rs", "let normalized_path = path.clean();",
+            """if !path.is_absolute() || !path.is_file() {
+            return Err(ParserLoadError::CacheError("not a regular parser file".into()));
+        }
+        let normalized_path = path.clean();""")
+    # A one-document CLI never reloads. Keep the upstream base map, query
+    # merging and parser loading, but defer configured loads until requested.
+    # Count parser attempts from both paths against the same budget.
     coordinator = source/"src/language/coordinator.rs"
     replace(coordinator, "    language_registry: LanguageRegistry,",
             "    pub(crate) loads: std::sync::atomic::AtomicUsize,\n"
+            "    configured: HashMap<String, LanguageSettings>,\n"
             "    language_registry: LanguageRegistry,")
     replace(coordinator, "            language_registry: LanguageRegistry::new(),",
             "            loads: Default::default(),\n"
+            "            configured: Default::default(),\n"
             "            language_registry: LanguageRegistry::new(),")
-    marker = "        // Warning: parser may not exist yet (dynamic discovery)"
+    marker = "    /// Ensure a language parser is loaded, attempting dynamic load if needed."
+    replace(coordinator, marker, """    pub(crate) fn configure_once(&mut self, settings: WorkspaceSettings) {
+        self.config_store.update_from_settings(&settings);
+        self.build_base_map(&settings.languages);
+        self.configured = settings.languages;
+    }
+
+""" + marker)
+    # Candidate-only LSP detection normally collapses aliases before loading.
+    # Preserve derived parser/query overrides for files and projected sides.
+    body = coordinator.read_text()
+    start = body.index("    pub(crate) fn candidate_language_for_document(")
+    end = body.index("    /// Possible document grammars", start)
+    detect = body[start:end]
+    replace(coordinator, detect, detect.replace("self.resolve_base(", "self.document_base(") + """
+    fn document_base(&self, id: &str) -> Option<String> {
+        if self.configured.get(id).is_some_and(|c| c.queries.is_some() || c.parser.is_some()) {
+            return Some(id.to_owned());
+        }
+        self.grammar_base(id)
+    }
+
+    // Match load_derived_language_inner: a self-referencing, parserless
+    // base supplies settings only. Its children use their own grammars.
+    fn grammar_base(&self, id: &str) -> Option<String> {
+        self.resolve_base(id).filter(|base| {
+            self.configured.get(base).is_none_or(|c| should_eager_load_language(base, c))
+        })
+    }
+
+    pub(crate) fn derives_from_diff(&self, id: &str) -> bool {
+        let mut base = self.grammar_base(id);
+        for _ in 0..crate::MAX_LOADS {
+            let Some(name) = base else { return false; };
+            if name == "diff" {
+                return true;
+            }
+            base = self.grammar_base(&name);
+        }
+        false
+    }
+
+""")
+    marker = "        if search_paths.is_empty() {"
+    replace(coordinator, marker, """        if let Some(config) = self.configured.get(language_id)
+            && should_eager_load_language(language_id, config)
+        {
+            return if config.base.is_some() {
+                self.load_derived_language(language_id, config, &self.configured,
+                    &search_paths, &mut HashSet::new())
+            } else {
+                self.load_single_language(language_id, config, &search_paths)
+            };
+        }
+""" + marker)
+    marker = "        visited.insert(lang_name.to_string());"
+    replace(queries, marker, """        if visited.len() >= crate::MAX_LOADS {
+            crate::preferences::fail();
+            return Err(QueryLoadError::NotFound);
+        }
+""" + marker)
+    marker = "        let inserted = visiting.insert(derived_name.to_string());"
     replace(coordinator, marker, """        if self.loads.fetch_add(1, std::sync::atomic::Ordering::Relaxed) >= crate::MAX_LOADS {
             return LanguageLoadResult::default();
+        }
+""" + marker)
+    # The coordinator records configured failures as misses, potentially
+    # discarding their events. Remember an actual broken library separately.
+    marker = "                    if !matches!(lib_path.try_exists(), Ok(false)) {"
+    replace(coordinator, marker, marker + "\n                        crate::preferences::fail();")
+    marker = "        let library_path =\n            QueryLoader::resolve_library_path"
+    replace(coordinator, marker, """        if self.loads.fetch_add(1, std::sync::atomic::Ordering::Relaxed) >= crate::MAX_LOADS {
+            return Err(LanguageLoadResult::default());
         }
 """ + marker)
 
@@ -148,7 +235,7 @@ def prepare(stage):
     lock = source/"Cargo.lock"
     replace(lock, ' "env_logger",\n "filetime",', ' "env_logger",\n "fancy-regex",\n "filetime",')
     replace(lock, ' "insta",\n "libloading",', ' "insta",\n "libc",\n "libloading",')
-    replace(lock, ' "ulid",\n "ureq",', ' "ulid",\n "unicode-segmentation",\n "unicode-width",\n "ureq",')
+    replace(lock, ' "ulid",\n "ureq",', ' "ulid",\n "unicode-segmentation",\n "ureq",')
     with lock.open("a") as f:
         f.write(VIEW_LOCK)
 

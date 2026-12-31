@@ -10,9 +10,9 @@ test "virtual name takes the final path component only" {
 test "probe one byte past the document limit, then stream with bounded reads" {
     provide { std.sys.Host, Kakehashi } {
         provide { std.sys.Stdio.Capture } {
-            let options = Options { explicit: false, width: 0, file: .None, color: .Always, language: "plaintext" }
+            let options = Options { explicit: false, file: .None, color: .Always, language: "plaintext" }
             let bytes: Vec<u8> = Vec.filled(DOCUMENT_LIMIT, 65)
-            let s = Input { pending: std.bytes.Bytes.from_vec(move bytes), output: std.bytes.Bytes.new(), checked: 0, analyzing: true, color: true }
+            let s = Input { pending: std.bytes.Bytes.from_vec(move bytes), output: std.bytes.Bytes.new(), checked: 0, analyzing: true }
             assert read_budget(s) == 1
             assert advance_input(mut s, DOCUMENT_LIMIT, options) ?? false
             assert std.sys.Stdio.Capture.stdout_bytes().is_empty()

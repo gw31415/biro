@@ -19,7 +19,6 @@ priv struct Input {
     output: std.bytes.Bytes,
     checked: u64,
     analyzing: bool,
-    color: bool,
 }
 
 priv fn read_budget(s: Input) -> u64 {
@@ -43,9 +42,8 @@ priv fn advance_input(mut s: Input, count: u64, options: Options) -> bool
             s.checked = used
             if count != 0 { return true }
             if used == 0 { return false }
-            if !prepare(options, s.color, s.pending, mut s.output) {
-                if s.color { std.sys.Stdio.eprintln("biro: highlighting unavailable") }
-                else { std.sys.Stdio.eprintln("biro: side-by-side display unavailable") }
+            if !prepare(options, s.pending, mut s.output) {
+                std.sys.Stdio.eprintln("biro: highlighting unavailable")
             }
             if s.output.is_empty() { let _ = write_output(s.pending)? }
             else { let _ = write_output(s.output)? }
@@ -71,14 +69,11 @@ priv fn advance_input(mut s: Input, count: u64, options: Options) -> bool
 priv fn run_input(options: Options, color: bool)
     needs { std.sys.Stdio, std.sys.Fs, Kakehashi }
     fails { std.sys.IoError } {
-    // Without color or a usable second column, every outcome is plain.
-    let layout = options.width >= 20 && (options.width != AUTO_WIDTH || std.sys.Stdio.is_tty(1))
     let state = Input {
         pending: std.bytes.Bytes.with_capacity(READ_SIZE + 4),
         output: std.bytes.Bytes.new(),
         checked: 0,
-        analyzing: color || layout,
-        color,
+        analyzing: color,
     }
     if options.file is .Some(path) {
         let fd = std.sys.Fs.open_os(path, .Read)?

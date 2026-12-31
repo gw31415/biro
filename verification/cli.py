@@ -66,9 +66,7 @@ class Fixture(unittest.TestCase):
         self.assertEqual(proc.returncode, code, (args, proc.stderr[:500]))
         self.assertEqual(bool(proc.stderr), err, (args, proc.stderr[:500]))
         if err and code == 0:
-            warning = (b"biro: side-by-side display unavailable\n" if "--color=never" in args
-                       else b"biro: highlighting unavailable\n")
-            self.assertEqual(proc.stderr, warning)
+            self.assertEqual(proc.stderr, b"biro: highlighting unavailable\n")
         return proc.stdout
 
     def private_install(self):
@@ -158,91 +156,30 @@ class CLI(Fixture):
         finally:
             os.close(write_fd)
 
-    def test_width(self):
-        for arg in ("", "0", "-1", "４０", "٢٠", "20 ", "+20", "4097", "9" * 100):
-            self.assertEqual(self.cli("-y", "-W", arg, code=2, err=True), b"")
-        for args in [("-W20",), ("-y", "-l", "plaintext"), ("-l", "rust", "-y"),
-                     ("-y", "--width"), ("-y", "-y"), ("-y", "-W20", "--width=20")]:
-            self.assertEqual(self.cli(*args, code=2, err=True), b"")
-        for args in [("-y",), ("-y", "-W1"), ("-y", "--width=19")]:
-            self.assertEqual(self.cli(*args, data=PAIR, env=dict(self.env, COLUMNS="80")), PAIR)
-        expected = HEADER + b"-foo = 1 | +foo = 2\n ;       |  ;\n"
-        for args in [("-W", "20", "-y"), ("--side-by-side", "--width=0020"),
-                     ("-l", "diff", "-y", "--width", "20")]:
-            self.assertEqual(self.cli(*args, data=PAIR), expected)
-        wide = self.cli("-y", "-W4096", data=PAIR)
-        self.assertEqual(wide, HEADER + b"-foo = 1;".ljust(2047) + b"| +foo = 2;\n")
-
-    def test_terminal_width(self):
-        from concurrent.futures import ThreadPoolExecutor
-        import fcntl
-        import struct
-        import termios
-        master, slave = pty.openpty()
-        try:
-            tty.setraw(slave)
-            for columns, args, effective in [(0, [], 0), (19, [], 0), (20, [], 20),
-                                             (88, ["-W20"], 20), (19, ["-W40"], 40),
-                                             (5000, [], 4096)]:
-                fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack("HHHH", 24, columns, 0, 0))
-                # Exceed the PTY buffer even on hosts with larger queues.
-                data = PAIR * 16 if columns == 5000 else PAIR
-                expected = self.cli("-y", f"-W{effective}", data=data) if effective else data
-                actual = bytearray()
-                # Drain the master while run() handles stdin, stderr and timeout cleanup.
-                with ThreadPoolExecutor(max_workers=1) as worker:
-                    deadline = time.monotonic() + 6
-                    child = worker.submit(subprocess.run, [BIN, "--color=never", "-y", *args],
-                                          input=data, stdout=slave, stderr=subprocess.PIPE,
-                                          cwd=self.root, env=self.env, timeout=6)
-                    while len(actual) < len(expected):
-                        remaining = deadline - time.monotonic()
-                        if remaining <= 0 or not select.select([master], [], [], remaining)[0]:
-                            break
-                        actual.extend(os.read(master, 4096))
-                    proc = child.result()
-                self.assertEqual((proc.returncode, proc.stderr), (0, b""))
-                self.assertEqual(actual, expected)
-                self.assertFalse(select.select([master], [], [], 0)[0])
-        finally:
-            os.close(master)
-            os.close(slave)
+    def test_removed_options(self):
+        help_text = self.cli("--help")
+        for args in [("-y",), ("--side-by-side",), ("-W", "20"), ("-W20",),
+                     ("--width", "20"), ("--width=20",), ("-y", "-W20")]:
+            self.assertNotIn(args[0].encode(), help_text)
+            self.assertEqual(self.cli(*args, data=PAIR, code=2, err=True), b"")
+        (self.root / "-y").write_bytes(PAIR)
+        self.assertEqual(self.cli("--", "-y"), PAIR)
 
     def test_without_assets(self):
         patch = probe.PATCH.encode()
-        flags = ("-y", "-W60")
-        out = self.cli(COLOR, *flags, data=patch)
+        out = self.cli(COLOR, data=patch)
         self.assertIn(b"\x1b[31m-" + RESET, out)
         self.assertIn(b"\x1b[32m+" + RESET, out)
         self.assertNotIn(KEYWORD, out)
         plain = SGR.sub(b"", out)
-        self.assertIn(b"| +    let x = 2;", plain)
+        self.assertEqual(plain, patch)
         # A broken library would make a parser startup observable as a warning.
         (self.data / "parser").mkdir()
         for suffix in ("so", "dylib"):
             (self.data / f"parser/rust.{suffix}").write_bytes(b"invalid")
         for env in (self.env, dict(self.env, KAKEHASHI_DATA_DIR=".")):
-            self.assertEqual(self.cli("--color=never", *flags, data=patch, env=env), plain)
+            self.assertEqual(self.cli("--color=never", data=patch, env=env), plain)
         self.assertFalse(any(self.cache.iterdir()))
-
-    def test_layout(self):
-        def check(data, expected, width=33):
-            for mode in ("--color=never", COLOR):
-                out = self.cli(mode, "-y", f"-W{width}", data=data)
-                self.assertEqual(SGR.sub(b"", out) if mode == COLOR else out, expected)
-
-        check(b"before\n" + HEADER + b"-foo = 1;\n" + NOTE + b"+foo = 2;\n" + NOTE + b"after\n",
-              b"before\n" + HEADER + b"-foo = 1;       |\n" + NOTE + b"                | +foo = 2;\n"
-              + NOTE + b"after\n")
-        check((HEADER + b"-a\tb\n+zzzzzzzz\n").replace(b"\n", b"\r\n"),
-              HEADER + b"-a       b      |\n                | +zzzzzzzz\n")
-        prefix = FILES + b"@@ -1,3 +1,3 @@\n"
-        check(prefix + b"\n \n-a\n+b\n",
-              prefix + b"                |  \n" * 2 + b"-a              |\n                | +b\n")
-        check(HEADER + "-1234567🍣e\u0301\n+xyz\n".encode(),
-              HEADER + "-1234567  |\n 🍣e\u0301      |\n          | +xyz\n".encode(), 21)
-        check(b"12345678901234567890\tX\n" + PAIR,
-              b"12345678901234567890\n    X\n" + HEADER + b"-foo = 1 | +foo = 2\n ;       |  ;\n", 20)
 
     def test_ranges(self):
         valid = [
@@ -255,10 +192,9 @@ class CLI(Fixture):
         for body in valid:
             with self.subTest(body=body):
                 patch = FILES + body
-                out = self.cli("-y", "-W50", data=patch)
-                self.assertIn(b"|", out)
-                self.assertEqual(out.count(NOTE), body.count(NOTE))
-                self.assertEqual(SGR.sub(b"", self.cli(COLOR, "-l", "diff", data=patch)), patch)
+                out = self.cli(COLOR, "-l", "diff", data=patch)
+                self.assertNotEqual(out, patch)
+                self.assertEqual(SGR.sub(b"", out), patch)
 
     def test_reject_whole_patch(self):
         change = b"@@ -1 +1 @@\n-a\n+b\n"
@@ -280,9 +216,7 @@ class CLI(Fixture):
         ]:
             with self.subTest(bad=bad):
                 patch = PAIR + b"next file\n" + bad
-                for args in [(COLOR, "-l", "diff"), (COLOR, "-y", "-W50"),
-                             ("--color=never", "-y", "-W50")]:
-                    self.assertEqual(self.cli(*args, data=patch), patch)
+                self.assertEqual(self.cli(COLOR, "-l", "diff", data=patch), patch)
 
     def test_stream_before_eof(self):
         def probe_output(args, chunks, expect_buffering):
@@ -310,13 +244,11 @@ class CLI(Fixture):
                     if proc.poll() is None:
                         proc.kill()
 
-        for args in [(COLOR,), ("--color=never", "-y", "-W60")]:
-            probe_output(args, [b"\x1b[31m123\n"], True)
-            probe_output(args, [b"a\xf0\x9f", b"\x9a\x80\r", b"\n\xe2\x80", b"\xae!"], True)
-            probe_output(args, [b"x\r", b"Z"], True)
-            probe_output(args, [b"x\xe2", b"Z"], True)
-        for width in [(), ("-W19",)]:
-            probe_output(("--color=never", "-y", *width), [PAIR], False)
+        for chunks in [[b"\x1b[31m123\n"], [b"a\xf0\x9f", b"\x9a\x80\r", b"\n\xe2\x80", b"\xae!"],
+                       [b"x\r", b"Z"], [b"x\xe2", b"Z"]]:
+            probe_output((COLOR,), chunks, True)
+        for args in [(), ("--color=never", "-l", "diff")]:
+            probe_output(args, [PAIR], False)
 
     def test_unsafe_and_over_limit(self):
         controls = "".join(map(chr, [0x61C, 0x200E, 0x200F, *range(0x202A, 0x202F),
@@ -324,7 +256,7 @@ class CLI(Fixture):
         for suffix in (controls, b"\x1b[31m", b"\r", b"\xc2\x9b", b"\xff", b"\0"):
             data = PAIR[:-1] + suffix + b"z\n"
             for mode in (COLOR, "--color=never"):
-                self.assertEqual(self.cli(mode, "-y", "-W50", data=data), escaped(data))
+                self.assertEqual(self.cli(mode, data=data), escaped(data))
         path = self.root / "large.diff"
         for at in (65534, 65535, LIMIT - 1, LIMIT):
             for tail in ("\u202e🍣".encode(), b"\r\n", b"\rX"):
@@ -333,24 +265,24 @@ class CLI(Fixture):
                 expected = escaped(raw)
                 self.assertTrue(self.cli("--color=never", path) == expected)
                 if at >= LIMIT - 1:
-                    self.assertTrue(self.cli(COLOR, "-y", "-W40", path) == expected)
-                    self.assertTrue(self.cli("--color=never", "-y", "-W40", data=raw) == expected)
+                    self.assertTrue(self.cli(COLOR, path) == expected)
+                    self.assertTrue(self.cli("--color=never", data=raw) == expected)
         self.assertFalse(any(self.cache.iterdir()))
 
     def test_budgets(self):
-        # The extra row disables pairing, while still rendering both columns.
+        # The extra row disables pairing but preserves all input bytes.
         for n in (64, 65):
             patch = FILES + f"@@ -1,{n} +1,{n} @@\n".encode() + b"-x = 1\n" * n + b"+x = 2\n" * n
-            out = self.cli(COLOR, "-y", "-W50", data=patch)
-            self.assertEqual(out.count(b"|"), n if n == 64 else n * 2)
+            out = self.cli(COLOR, data=patch)
+            self.assertEqual(SGR.sub(b"", out), patch)
             self.assertEqual(out.count(b"\x1b[4m"), n * 2 if n == 64 else 0)
         patch = FILES + b"".join(f"@@ -{i} +{i} @@\n-x = 1\n+x = 2\n".encode()
                                  for i in range(1, 1025))
-        self.assertEqual(self.cli("-y", "-W50", data=patch).count(b"|"), 1024)
+        out = self.cli(COLOR, "-l", "diff", data=patch)
+        self.assertEqual(SGR.sub(b"", out), patch)
+        self.assertEqual(out.count(b"\x1b[32m+" + RESET), 1024)
         over = patch + b"@@ -1025 +1025 @@\n-x = 1\n+x = 2\n"
-        self.assertTrue(self.cli("-y", "-W50", data=over) == over)
-        padded = FILES + b"@@ -0,0 +1,8192 @@\n" + b"+a\n" * 8192
-        self.assertTrue(self.cli("-y", "-W4096", "--color=never", data=padded, err=True) == padded)
+        self.assertEqual(self.cli(COLOR, "-l", "diff", data=over), over)
 
 
 class Real(Fixture):
@@ -553,13 +485,7 @@ class Real(Fixture):
                 out = self.cli(COLOR, "-l", "diff", data=patch)
                 self.assertEqual(SGR.sub(b"", out), patch)
                 block = style + body + RESET
-                old, new = (block, keyword) if sign == b"-" else (keyword, block)
-                self.assertIn(new, out.splitlines()[4])
-                columns = self.cli(COLOR, "-y", "-W60", data=patch)
-                self.assertEqual(SGR.sub(b"", columns), self.cli("-y", "-W60", data=patch))
-                left, right = columns.splitlines()[4].split(b"|")
-                self.assertIn(old, left)
-                self.assertIn(new, right)
+                self.assertIn(keyword if sign == b"-" else block, out.splitlines()[4])
         comment = self.cli(COLOR, data=probe.COMMENT.encode())
         self.assertIn(b"\x1b[2mlet ", comment.splitlines()[4])
         self.assertIn(KEYWORD, comment.splitlines()[6])
@@ -575,7 +501,7 @@ class Real(Fixture):
         self.assertIn(b"\x1b[35mdef" + RESET, out)
         self.assertEqual(SGR.sub(b"", out), patch)
         invalid = patch.replace(b'a/old file.rs"', b'a/old file.rs')
-        out = self.cli(COLOR, "-y", "-W80", data=invalid)
+        out = self.cli(COLOR, "-l", "diff", data=invalid)
         self.assertNotIn(KEYWORD, out)
         self.assertIn(b"\x1b[31m-" + RESET, out)
         self.assertIn(b"\x1b[35mdef" + RESET, out)
@@ -586,25 +512,22 @@ class Real(Fixture):
         self.assertNotIn(b"\x1b[31m-", rust)
         self.assertEqual(self.cli(COLOR, path), rust)
         self.assertEqual(self.cli(COLOR, "-l", "plaintext", path), patch)
-        self.assertEqual(self.cli(COLOR, "-y", "-W80", path),
-                         self.cli(COLOR, "-y", "-W80", "-l", "diff", data=patch))
+        self.assertEqual(self.cli(COLOR, "-l", "diff", path),
+                         self.cli(COLOR, "-l", "diff", data=patch))
         self.assertIn(b"\x1b[31m-", self.cli(COLOR, "-l", "diff", path))
 
-    def test_expanded_tab_decoration(self):
+    def test_preserve_diff_bytes(self):
         patch = HEADER + b"-\tlet x = 1;\n+        let x = 1;\n"
-        for width in ("-W60", "-W20"):
-            plain = self.cli("--color=never", "-y", width, data=patch)
-            colored = self.cli(COLOR, "-y", width, data=patch)
-            self.assertEqual(SGR.sub(b"", colored), plain)
-            self.assertNotIn(b"\t", plain)
-            rows = colored[len(HEADER):].splitlines()
-            self.assertEqual(len(rows), 1 if width == "-W60" else 3)
-            for side in (0, 1):
-                cells = [row.split(b"|")[side] for row in rows]
-                marked = [run for cell in cells for run in re.findall(rb"\x1b\[4m( +)\x1b\[0m", cell)]
-                self.assertEqual(b"".join(marked), b" " * 8)
-                if width == "-W20":
-                    self.assertEqual(len(marked), 2)
+        for raw in [patch, patch.replace(b"\n", b"\r\n"), patch + NOTE,
+                    patch.replace(b"x", b"x\x1b[31m"), patch.replace(b"x", b"x\xff")]:
+            expected = escaped(raw)
+            self.assertEqual(self.cli("--color=never", data=raw), expected)
+            out = self.cli(COLOR, "-l", "diff", data=raw)
+            self.assertEqual(SGR.sub(b"", out), expected)
+            self.assertEqual(out.count(b"\r\n"), raw.count(b"\r\n"))
+            if raw == patch:
+                self.assertEqual(out.count(KEYWORD), 2)
+                self.assertIn(b"\x1b[4m\t" + RESET, out)
 
     def test_ordinary_grapheme(self):
         keycap = "1️⃣".encode()
@@ -625,10 +548,10 @@ class Real(Fixture):
         for digit in (b"1", b"2"):
             self.assertIn(b"\x1b[4;36m" + digit + RESET, out)
         patch = HEADER + '-let a = "👩‍🔧";\n+let a = "👩‍🎨";\n'.encode()
-        out = self.cli(COLOR, "-y", "-W23", data=patch)
+        out = self.cli(COLOR, data=patch)
         for emoji in ("👩‍🔧", "👩‍🎨"):
             self.assertIn(b"\x1b[4;33m" + emoji.encode() + RESET, out)
-        self.assertEqual(SGR.sub(b"", out), self.cli("-y", "-W23", data=patch))
+        self.assertEqual(SGR.sub(b"", out), patch)
 
     def test_theme(self):
         config = Path(self.env["XDG_CONFIG_HOME"]) / "tree-sitter/config.json"
@@ -670,7 +593,7 @@ class Real(Fixture):
         for suffix in ("so", "dylib"):
             (data / "parser" / f"python.{suffix}").write_bytes(b"invalid")
         patch = probe.MIXED.encode()
-        self.assertEqual(self.cli(COLOR, "-y", "-W80", data=patch, env=env, err=True), patch)
+        self.assertEqual(self.cli(COLOR, data=patch, env=env, err=True), patch)
 
     def test_real(self):
         for text, args, needles in [
