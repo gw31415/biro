@@ -40,6 +40,8 @@ python3 -B verification/fish.py
 
 ### 基準版との比較
 
+連結、制御文字の可視化、複数ファイルの着色は [dc08753 との比較手順](../research/throughput/README.md)を参照。
+
 [比較スクリプト](../research/latency/view.py)には異なる実行ファイルを二つ渡す。基準版 `ddff552` と現行版で同じ言語資産を使い、両方に共通する出力形式で測定する。上の言語資産に加え、Linux では GNU time、macOS ではシステムの time を使う。
 
 ```sh

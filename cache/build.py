@@ -137,15 +137,25 @@ def prepare(stage):
     queries = source/"src/language/query_loader.rs"
     for arg in ("path", "&normalized_path"):
         replace(queries, f"fs::read_to_string({arg})", f"crate::preferences::read_query({arg})")
-    replace(source/"src/language/loader.rs", "let normalized_path = path.clean();",
+    loader = source/"src/language/loader.rs"
+    # Both upstream caches require the canonical path. Resolve it once.
+    replace(loader, "let library = immortal_library(&normalized_path)?;",
+            "let library = immortal_library(&cache_key.1)?;")
+    replace(loader, "let key = resolved_library_path(normalized_path);",
+            "let key = normalized_path.to_path_buf();")
+    replace(loader, "let normalized_path = path.clean();",
             """if !path.is_absolute() || !path.is_file() {
             return Err(ParserLoadError::CacheError("not a regular parser file".into()));
         }
         let normalized_path = path.clean();""")
-    # A one-document CLI never reloads. Keep the upstream base map, query
+    # Each document gets a fresh coordinator. Keep the upstream base map, query
     # merging and parser loading, but defer configured loads until requested.
     # Count parser attempts from both paths against the same budget.
     coordinator = source/"src/language/coordinator.rs"
+    # Share only kakehashi's exact (grammar, resolved query text) memo.
+    for declaration in ("type CompiledQueries = HashMap<",
+                        "compiled_queries: Arc<Mutex<CompiledQueries>>,"):
+        replace(coordinator, declaration, "pub(crate) " + declaration)
     replace(coordinator, "    language_registry: LanguageRegistry,",
             "    pub(crate) loads: std::sync::atomic::AtomicUsize,\n"
             "    configured: HashMap<String, LanguageSettings>,\n"
@@ -254,6 +264,15 @@ def prepare(stage):
         f.write('\n[patch.crates-io]\ntree-sitter = { path = "../tree-sitter" }\n')
     replace(source/"Cargo.lock", 'source = "registry+https://github.com/rust-lang/crates.io-index"\n'
             f'checksum = "{DIGEST}"\n', "")
+    # A short regex can expand into a large automaton. Check actual compiled
+    # text predicates, including negated and any-match variants.
+    replace(tree/"binding_rust/lib.rs", "impl Query {", """impl Query {
+    #[doc(hidden)]
+    pub fn biro_has_regex(&self) -> bool {
+        self.text_predicates.iter().flatten()
+            .any(|p| matches!(p, TextPredicateCapture::MatchString(..)))
+    }
+""")
     glue = hashlib.sha256(DIGEST.encode())
     for filename in ("cache.h", "storage.h", "analysis.h"):
         body = (HERE/filename).read_bytes()

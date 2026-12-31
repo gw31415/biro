@@ -147,6 +147,65 @@ class CLI(Fixture):
             self.assertTrue(self.cli("--color=never", data=raw) == raw[:-1] + b"\\xFF")
         self.assertFalse(any(self.cache.iterdir()))
 
+    def test_short_ascii_runs(self):
+        # Move each stop through all 32 lanes, including the first lane
+        # after a complete printable block and the short scalar tail.
+        stops = (b"\t", b"\n", b"\x1b", b"\xff", b"\r", b"\r\n", b"\x7f", b"\xc2\x9b",
+                 b"\xe2\x80\xae", b"\xf0\x9f", "€日本語".encode())
+        for stop in stops:
+            with self.subTest(stop=stop):
+                raw = b"".join(b"\x1b[0m" + b"a" * n + stop + b"X\t\n" for n in range(68))
+                expected = escaped(raw)
+                for mode in (COLOR, "--color=never"):
+                    self.assertEqual(self.cli(mode, data=raw), expected)
+
+    def test_whitespace_after_escape(self):
+        lines = (b"\t", b"\n", b"x\n", b"x\r\n", b"xxx\r\n", b"xxxxx\r\n", b"ab\tc\td\t")
+        raw = b"".join(b"\x1b" + line * count + b"\xff" for line in lines
+                       for count in (1, 2, 3, 4, 5, 8192 // len(line)))
+        raw += b"".join(b"\x1b" + space * n + stop for n in range(1, 68)
+                        for space in (b"\t", b"\n") for stop in (b"\0", b"\x7f"))
+        expected = escaped(raw)
+        for mode in (COLOR, "--color=never"):
+            self.assertEqual(self.cli(mode, data=raw), expected)
+
+    def test_mixed_runs(self):
+        # Exercise every alignment of CRLF after a group of single-byte
+        # escapes, including a CR at the end of a SIMD block.
+        dense = b"".join(b"\x7f\0\xff\r" * 32 + b"\x1b" * offset + b"\r\n" for offset in range(32))
+        # A malformed continuation may follow a long, valid non-ASCII run.
+        # The lead and any valid continuations must be escaped separately.
+        prefix = "“日本語” • © € ★".encode() * 16
+        sparse = b"".join(prefix + lead + b"X" + b"a" * 300 + b"\xff" for lead in
+                          (b"\xc2", b"\xe2\x80", b"\xf0\x90\x80", b"\xed\xa0", b"\xf4\x90"))
+        raw = (dense + sparse + "\u061c\u200e\u202e\u2069\x9b".encode()) * 30
+        path = self.root / "binary"
+        path.write_bytes(raw)
+        expected = escaped(raw)
+        for mode in (COLOR, "--color=never"):
+            self.assertTrue(self.cli(mode, path) == expected)
+            self.assertTrue(self.cli(mode, data=raw) == expected)
+
+    def test_sparse_escapes_across_files(self):
+        # A harmless candidate, a long gap and a real bidi control. The
+        # trailing run can be written directly from the input buffer.
+        sparse = ("€" + "a" * 4096 + "©" + "b" * 256 + "\u202e").encode()
+        first = sparse.ljust(65536, b"z")
+        (self.root / "large").write_bytes(first)
+        (self.root / "small").write_bytes(b"\xff")
+        for mode in (COLOR, "--color=never"):
+            output = self.cli(mode, "large", "missing", "small", "-", "large",
+                              data=b"\x1b", code=1, err=True)
+            self.assertTrue(output == escaped(first) + b"\\xFF\\x1B" + escaped(first))
+
+    def test_operand_boundaries(self):
+        parts = [b"\r", b"\n\xe2\x80", b"\xae\0", b"\xc2", b"\x9f"]
+        for index, raw in enumerate(parts):
+            (self.root / str(index)).write_bytes(raw)
+        for mode in (COLOR, "--color=never"):
+            self.assertEqual(self.cli(mode, "0", "1", "-", "3", "4", "-", data=parts[2]),
+                             b"".join(escaped(raw) for raw in parts))
+
     def test_output_error(self):
         if not Path("/dev/full").exists():
             self.skipTest("no /dev/full")
@@ -163,6 +222,14 @@ class CLI(Fixture):
             p = subprocess.run([BIN], input=b"line\n"*50000, stdout=write_fd,
                                stderr=subprocess.PIPE, env=self.env, timeout=4)
             self.assertEqual((p.returncode, p.stderr), (0, b""))
+            # EPIPE must stop processing before the next open, preserving
+            # an earlier input failure if one occurred.
+            os.mkfifo(self.root / "unread")
+            for before in ([], ["missing"]):
+                p = subprocess.run([BIN, COLOR, *before, "-", "unread"], cwd=self.root,
+                                   input=b"\x7f\xff" * 50000, stdout=write_fd,
+                                   stderr=subprocess.PIPE, env=self.env, timeout=4)
+                self.assertEqual((p.returncode, bool(p.stderr)), (len(before), bool(before)))
         finally:
             os.close(write_fd)
 

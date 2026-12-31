@@ -6,6 +6,7 @@ priv fn bidi(n: u32) -> bool {
 }
 
 // Decode only C1 and Bidi_Control candidates. Other invalid bytes escape individually.
+@inline(always)
 priv fn unsafe_scalar(data: [u8], at: u64) -> Option<std.text.Decoded> {
     let b = data[at]
     if b != 194 && b != 216 && b != 226 { return .None }
@@ -14,45 +15,123 @@ priv fn unsafe_scalar(data: [u8], at: u64) -> Option<std.text.Decoded> {
     if n <= 159 || bidi(n) { .Some(d) } else { .None }
 }
 
-// SIMD nibble intersection flags C0 except LF/TAB, DEL, C2/E2 and D8.
-// Use only on validated UTF-8. The latter three are lead bytes.
-priv fn clean(data: [u8]) -> bool {
-    let lo: [u8; 16] = [3,3,11,3,3,3,3,3,19,2,2,3,3,3,3,7]
-    let hi: [u8; 16] = [1,2,0,0,0,0,0,4,0,0,0,0,8,16,8,0]
-    if !std.bytes.is_valid_utf8(data) { return false }
-    let i: u64 = 0
-    while i < data.len() {
-        i = std.bytes.find_stop_nibble(data, i, data.len(), lo, hi)
-        if i == data.len() { break }
-        if data[i] < 128 {
-            if data[i] != 13 || i + 1 == data.len() || data[i + 1] != 10 { return false }
-            i += 2
-        } else {
-            if unsafe_scalar(data, i).is_some() { return false }
-            i += 1
-        }
-    }
-    true
+@inline(always)
+priv fn lanes(v: simd<u8, 32>, b: u8) -> simd<bool, 32> {
+    v == std.simd.u8x32.splat(b)
 }
 
-// Slow path for mixed/invalid input. Advance only at scalar boundaries.
-priv fn safe_end(data: [u8], from: u64) -> u64 {
+// Byte offsets into the current read. Both prefixes end on scalar boundaries.
+// The safe prefix can pass through unchanged. The valid prefix can also
+// include controls and lets us resume searching without validating it again.
+@derive(Copy)
+priv struct Scan {
+    safe: u64,
+    valid: u64,
+}
+
+// Malformed.at can identify a missing or invalid continuation. Exclude its
+// lead too, so the returned prefix always ends on a scalar boundary.
+priv fn valid_len(data: [u8]) -> u64 {
+    std.bytes.validate_utf8(data) catch {
+        std.Malformed { at } => return std.bytes.utf8_safe_prefix_len(data, at),
+    }
+    data.len()
+}
+
+// Printable ASCII, TAB and LF need no UTF-8 validation.
+priv fn scan(data: [u8]) -> Scan {
+    let i = ascii_end(data)
+    if i == data.len() || data[i] < 128 {
+        return Scan { safe: i, valid: i }
+    }
+    let valid = i + valid_len(data[i..])
+    Scan { safe: valid_stop(data[..valid], i, true), valid }
+}
+
+// C0 except TAB/LF, DEL and C2/D8/E2 need a closer look. After
+// a long gap, skip a complete CRLF here. Below 48 bytes the vector
+// loop handles closely spaced line breaks more cheaply.
+@inline(always)
+priv fn next_candidate(data: [u8], from: u64) -> u64 {
+    let lo: [u8; 16] = [3,3,11,3,3,3,3,3,19,2,2,3,3,3,3,7]
+    let hi: [u8; 16] = [1,2,0,0,0,0,0,4,0,0,0,0,8,16,8,0]
+    let start = from
+    loop {
+        let i = std.bytes.find_stop_nibble(data, start, data.len(), lo, hi)
+        if i - start < 48 || data.len() - i < 2 || data[i] != 13 || data[i + 1] != 10 { return i }
+        start = i + 2
+    }
+}
+
+// Only on valid UTF-8. Between escapes go straight to the exact
+// check of 32 possible starts with two bytes of lookahead.
+// Continuation bytes cannot start an escape, even across vector boundaries.
+priv fn valid_stop(data: [u8], from: u64, bulk: bool) -> u64 {
+    let i = if bulk { next_candidate(data, from) } else { from }
+    if i == data.len() { return i }
+    while data.len() - i >= 34 {
+        let x = std.simd.u8x32.load_slice(data, i)
+        let y = std.simd.u8x32.load_slice(data, i + 1)
+        let c0 = std.simd.u8x32.in_range(x, 0, 31)
+        let whitespace = std.simd.u8x32.in_range(x, 9, 10) |
+            (lanes(x, 13) & lanes(y, 10))
+        // C2 80..9F (C1), D8 9C (U+061C), E2 80/81 (remaining bidi controls).
+        let bad = (c0 ^ whitespace) | lanes(x, 127) |
+            (lanes(x, 194) & std.simd.u8x32.in_range(y, 128, 159)) |
+            (lanes(x, 216) & lanes(y, 156))
+        if std.simd.boolx32.any(lanes(x, 226)) {
+            let z = std.simd.u8x32.load_slice(data, i + 2)
+            let after_80 = std.simd.u8x32.in_range(z, 142, 143) |
+                std.simd.u8x32.in_range(z, 170, 174)
+            let after_81 = std.simd.u8x32.in_range(z, 166, 169)
+            bad |= lanes(x, 226) & ((lanes(y, 128) & after_80) | (lanes(y, 129) & after_81))
+        }
+        if std.simd.boolx32.any(bad) { return i + std.simd.boolx32.bitmask(bad).trailing_zeros().to_u64() }
+        i += 32
+        // A block with no possible lead or CR marks a gap between
+        // candidates. Resume the cheaper scan until the next one.
+        if !std.simd.boolx32.any(lanes(x, 226) | lanes(x, 194) | lanes(x, 216) | lanes(x, 13)) {
+            i = next_candidate(data, i)
+        }
+    }
+    while i < data.len() {
+        let x = data[i]
+        if x < 32 && x != 9 && x != 10 {
+            if x != 13 || i + 1 == data.len() || data[i + 1] != 10 { break }
+        }
+        if x == 127 || unsafe_scalar(data, i).is_some() { break }
+        i += 1
+    }
+    i
+}
+
+@inline(always)
+priv fn plain_ascii(x: u8) -> bool {
+    x == 9 || x == 10 || (x >= 32 && x < 127)
+}
+
+priv fn ascii_end(data: [u8]) -> u64 {
     let lo: [u8; 16] = [3,3,3,3,3,3,3,3,3,2,2,3,3,3,3,7]
     let hi: [u8; 16] = [1,2,0,0,0,0,0,4,2,2,2,2,2,2,2,2]
-    let i = from
-    while i < data.len() {
-        if data[i] < 128 {
-            i = std.bytes.find_stop_nibble(data, i, data.len(), lo, hi)
-            if i == data.len() { break }
-            if data[i] == 13 && i + 1 < data.len() && data[i + 1] == 10 {
-                i += 2
-                continue
-            }
-            if data[i] < 128 { break }
+    let i = std.bytes.find_stop_nibble(data, 0, data.len(), lo, hi)
+    if i == data.len() || data[i] != 13 { return i }
+    // CRLF is common in otherwise plain ASCII. Test the following byte
+    // in parallel and only extract the lane mask if a block fails.
+    while data.len() - i >= 33 {
+        let x = std.simd.u8x32.load_slice(data, i)
+        let y = std.simd.u8x32.load_slice(data, i + 1)
+        let safe = std.simd.u8x32.in_range(x, 32, 126) | std.simd.u8x32.in_range(x, 9, 10) |
+            (lanes(x, 13) & lanes(y, 10))
+        if !std.simd.boolx32.all(safe) {
+            return i + (std.simd.boolx32.bitmask(safe) ^ 0xFFFFFFFF).trailing_zeros().to_u64()
         }
-        let size = std.bytes.utf8_step(data, i) ?? 0
-        if size == 0 || unsafe_scalar(data, i).is_some() { break }
-        i += size
+        i += 32
+    }
+    while i < data.len() {
+        let x = data[i]
+        if plain_ascii(x) { i += 1 }
+        else if x == 13 && i + 1 < data.len() && data[i + 1] == 10 { i += 2 }
+        else { break }
     }
     i
 }
@@ -63,49 +142,194 @@ priv fn complete_prefix(data: [u8], final_chunk: bool) -> u64 {
     if data[n - 1] == 13 { n - 1 } else { std.bytes.utf8_safe_prefix_len(data, n) }
 }
 
-priv fn escape_one(data: [u8], at: u64, mut out: std.bytes.Bytes) -> u64 {
-    if unsafe_scalar(data, at) is .Some(d) {
-        let n: u32 = d.c
-        out.push_str("\\u{")
-        out.push_hex(n.to_u64(), 2, .Upper)
-        out.push_byte(125)
-        return at + d.len
-    }
-    out.push_str("\\x")
-    out.push_hex(data[at].to_u64(), 2, .Upper)
-    at + 1
+@inline(always)
+priv fn hex_pair(b: u8) -> u32 {
+    let hex = b"0123456789ABCDEF"
+    (hex[(b >> 4).to_u64()].to_u32() << 8) | hex[(b & 15).to_u64()].to_u32()
 }
 
-// Emit safe runs directly. Batch small runs on mixed input to bound write calls.
-priv fn stream(data: [u8], mut out: std.bytes.Bytes) -> bool
+// The only non-ASCII escapes are C1 and bidi controls, all within the BMP.
+@inline(always)
+priv fn unicode_escape(n: u32, mut dst: [u8]) -> u64 {
+    // Prefix "\u{" overlaps the first digit.
+    std.bytes.store_u32_be_slice(mut dst, 0, 0x5C757B00)
+    let j: u64 = 3
+    if n >= 4096 {
+        std.bytes.store_u16_be_slice(mut dst, j, hex_pair((n >> 8).to_u8()).to_u16())
+        j += 2
+    } else if n >= 256 {
+        let digits = b"0123456789ABCDEF"
+        dst[j] = digits[(n >> 8).to_u64()]
+        j += 1
+    }
+    std.bytes.store_u16_be_slice(mut dst, j, hex_pair((n & 255).to_u8()).to_u16())
+    dst[j + 2] = 125
+    j + 3
+}
+
+// Called at a scalar boundary. Continuations and invalid lead bytes
+// cannot start a scalar. LF disqualifies a group, so a CR can pair only
+// with a following LF beyond its last lane.
+priv fn dense_escapes(data: [u8], mut dst: [u8]) -> u64 {
+    let i: u64 = 0
+    let j: u64 = 0
+    while data.len() - i >= 16 {
+        let v = std.simd.u8x16.load_slice(data, i)
+        let must_escape = std.simd.u8x16.in_range(v, 0, 8) | std.simd.u8x16.in_range(v, 11, 31) |
+            std.simd.u8x16.in_range(v, 127, 193) | std.simd.u8x16.in_range(v, 245, 255)
+        if !std.simd.boolx16.all(must_escape) { break }
+        if data[i + 15] == 13 && i + 16 < data.len() && data[i + 16] == 10 { break }
+        // A high-bit swizzle index inserts zero. Each store interleaves
+        // four "\x" prefixes with the corresponding high and low hex digits.
+        let hex = std.simd.u8x16.from_array(b"0123456789ABCDEF")
+        let hi = std.simd.u8x16.swizzle(hex, v >> std.simd.u8x16.splat(4))
+        let lo = std.simd.u8x16.swizzle(hex, v & std.simd.u8x16.splat(15))
+        let prefix = std.simd.u8x16.from_array([92,120,0,0,92,120,0,0,92,120,0,0,92,120,0,0])
+        let k: u8 = 0
+        while k < 16 {
+            let offsets = std.simd.u8x16.splat(k)
+            let high = std.simd.u8x16.from_array([128,128,0,128,128,128,1,128,128,128,2,128,128,128,3,128])
+            let low = std.simd.u8x16.from_array([128,128,128,0,128,128,128,1,128,128,128,2,128,128,128,3])
+            let word = prefix | std.simd.u8x16.swizzle(hi, high | offsets) | std.simd.u8x16.swizzle(lo, low | offsets)
+            std.simd.u8x16.store_slice(word, mut dst, j)
+            j += 16
+            k += 4
+        }
+        i += 16
+    }
+    i
+}
+
+// Measured on macOS Apple Silicon and Linux x86-64. Select at build
+// time: extracting a SIMD byte mask is expensive on Apple Silicon.
+priv const PRINTABLE_WIDTH: u64 = if std.os.target() is .MacOs { 8 } else { 32 }
+
+// The high bit of each lane marks non-ASCII, DEL or forbidden C0.
+// Clearing high bits first prevents carries between adjacent bytes.
+@inline(always)
+priv fn word_stops(x: u64) -> u64 {
+    let bytes = x & 0x7F7F7F7F7F7F7F7F
+    let not_tab = (bytes ^ 0x0909090909090909).wrapping_add(0x7F7F7F7F7F7F7F7F)
+    let not_lf = (bytes ^ 0x0A0A0A0A0A0A0A0A).wrapping_add(0x7F7F7F7F7F7F7F7F)
+    let c0 = bytes.wrapping_add(0x6060606060606060) ^ 0x8080808080808080
+    let del = bytes.wrapping_add(0x0101010101010101)
+    (x | del | (c0 & not_tab & not_lf)) & 0x8080808080808080
+}
+
+@inline(never)
+priv fn printable_end(data: [u8], from: u64) -> u64 {
+    let i = from
+    while data.len() - i >= PRINTABLE_WIDTH {
+        if PRINTABLE_WIDTH == 8 {
+            let stops = word_stops(std.bytes.load_u64_le(data, i))
+            if stops != 0 { return i + stops.trailing_zeros() / 8 }
+        } else {
+            let x = std.simd.u8x32.load_slice(data, i)
+            let printable = std.simd.u8x32.in_range(x, 32, 126) | std.simd.u8x32.in_range(x, 9, 10)
+            if !std.simd.boolx32.all(printable) {
+                return i + (std.simd.boolx32.bitmask(printable) ^ 0xFFFFFFFF).trailing_zeros().to_u64()
+            }
+        }
+        i += PRINTABLE_WIDTH
+        // After eight words, let the bulk scan handle long ASCII runs.
+        if PRINTABLE_WIDTH == 8 && i - from >= 64 { break }
+    }
+    i
+}
+
+// Every complete byte expands by at most four. Preserve long safe runs
+// with one copy. Only search inside non-ASCII runs when UTF-8 is valid.
+priv fn escaped_block(data: [u8], initial: Scan, mut dst: [u8]) -> (u64, u64) {
+    let valid = initial.valid
+    let i = initial.safe
+    let start: u64 = 0
+    let j: u64 = 0
+    while i < data.len() {
+        // Handle two 3-byte scalars and their separator without setting
+        // up a vector scan. Printable ASCII can use its cheaper scan
+        // earlier. After 16 safe bytes a bulk scan pays off on CRLF.
+        if i - start >= 2 && i != initial.safe {
+            if i - start < 16 && data.len() - i >= PRINTABLE_WIDTH && plain_ascii(data[i]) {
+                i = printable_end(data, i)
+            } else if i < valid && i - start >= 7 {
+                i = valid_stop(data[..valid], i, false)
+            } else if i - start >= 16 {
+                let next = scan(data[i..])
+                valid = i + next.valid
+                i += next.safe
+            }
+            if i == data.len() { break }
+        }
+        let x = data[i]
+        if plain_ascii(x) {
+            i += 1
+            continue
+        }
+        if x == 13 && i + 1 < data.len() && data[i + 1] == 10 {
+            i += 2
+            continue
+        }
+        if x >= 194 && x <= 244 {
+            if unsafe_scalar(data, i) is .Some(d) {
+                if i > start { j += std.slice.copy_bytes(mut dst[j..], data[start..i]) }
+                let n: u32 = d.c
+                j += unicode_escape(n, mut dst[j..])
+                i += d.len
+                start = i
+                continue
+            }
+            let size = std.bytes.utf8_step(data, i) ?? 0
+            if size > 0 {
+                i += size
+                continue
+            }
+        }
+        if i > start { j += std.slice.copy_bytes(mut dst[j..], data[start..i]) }
+        std.bytes.store_u32_be_slice(mut dst, j, 0x5C780000 | hex_pair(x))
+        j += 4
+        i += 1
+        if data.len() - i >= 16 && (data[i] < 32 || data[i] >= 127) {
+            let count = dense_escapes(data[i..], mut dst[j..])
+            i += count
+            j += count * 4
+        }
+        start = i
+    }
+    // A long safe suffix is already available to the writer. At most one
+    // extra write per block, independent of the number of controls.
+    if data.len() - start >= 32768 { return (j, start) }
+    (j + std.slice.copy_bytes(mut dst[j..], data[start..]), data.len())
+}
+
+priv fn block_prefix(end: u64, at: u64, size: u64) -> u64 {
+    if end <= at { return 0 }
+    if end - at < size { end - at } else { size }
+}
+
+// Emit clean chunks directly. Batch mixed runs, including long ones, so
+// isolated escapes don't force a pair of writes for each safe run.
+priv fn stream(data: [u8], initial: Scan, mut out: std.bytes.Bytes) -> bool
     needs { std.sys.Stdio } fails { std.sys.IoError } {
     if data.len() == 0 { return true }
-    if clean(data) { return write_output(data)? }
-    stream_mixed(data, mut out)?
-}
-
-priv fn stream_mixed(data: [u8], mut out: std.bytes.Bytes) -> bool
-    needs { std.sys.Stdio } fails { std.sys.IoError } {
-    let i: u64 = 0
-    while i < data.len() {
-        let stop = safe_end(data, i)
-        if stop - i >= 256 || (out.is_empty() && stop > i) {
-            if !out.is_empty() {
-                if !write_output(out)? { return false }
-                out.clear()
-            }
-            if !write_output(data[i..stop])? { return false }
-        } else if stop > i { out.push_bytes(data[i..stop]) }
-        if stop == data.len() { break }
-        i = escape_one(data, stop, mut out)
-        if out.len() >= READ_SIZE {
-            if !write_output(out)? { return false }
-            out.clear()
+    if initial.safe == data.len() { return write_output(data)? }
+    // A buffered read during highlighting may exceed the streaming read size.
+    let limit = READ_SIZE + 4
+    let size = if data.len() < limit { data.len() } else { limit }
+    if out.len() < 4 * size { out.resize(4 * size, 0) }
+    let at: u64 = 0
+    while at < data.len() {
+        let n = if data.len() - at <= limit { data.len() - at } else {
+            complete_prefix(data[at..at + limit], false)
         }
-    }
-    if !out.is_empty() {
-        if !write_output(out)? { return false }
-        out.clear()
+        let block = Scan {
+            safe: block_prefix(initial.safe, at, n),
+            valid: block_prefix(initial.valid, at, n),
+        }
+        let (used, tail) = escaped_block(data[at..at + n], block, mut out.slice_mut(0, 4 * n))
+        assert used >= tail && used <= 4 * tail
+        if used != 0 && !write_output(out.view_range(0, used))? { return false }
+        if tail < n && !write_output(data[at + tail..at + n])? { return false }
+        at += n
     }
     true
 }

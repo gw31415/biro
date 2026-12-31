@@ -101,6 +101,76 @@ fn content_hint(text: &str) -> Option<&'static str> {
     None
 }
 
+// Only the CLI thread passes this memo from one document to the next.
+// Kakehashi stores weak references keyed by the grammar and complete query
+// text. Retain only fully compiled queries so partial loads are diagnosed anew.
+// Files are still resolved, read and charged against each document's limits.
+#[derive(Default)]
+struct Queries {
+    index: Arc<std::sync::Mutex<language::coordinator::CompiledQueries>>,
+    live: Vec<Arc<tree_sitter::Query>>,
+}
+
+thread_local! {
+    static QUERIES: std::cell::Cell<Option<Queries>> = const { std::cell::Cell::new(None) };
+}
+
+impl Queries {
+    fn save(mut self) {
+        const MAX_QUERIES: usize = 24;
+        let Ok(mut index) = self.index.lock() else {
+            return;
+        };
+        // Filter individual entries first. The Rust binding stores a
+        // quantifier per pattern/capture pair, and a small regex can expand
+        // into a large automaton.
+        index.retain(|(_, source), (query, skipped)| {
+            if source.capacity() > 64 * 1024 || !skipped.is_empty() {
+                return false;
+            }
+            query.upgrade().is_some_and(|q| {
+                q.pattern_count() <= 512
+                    && q.pattern_count().saturating_mul(q.capture_names().len()) <= 32 * 1024
+                    && !q.biro_has_regex()
+            })
+        });
+
+        // Never let hash iteration order decide which queries survive.
+        // On overflow release the previous pins and retry with just the
+        // queries still held by this document's coordinator.
+        for _ in 0..2 {
+            let mut live = Vec::with_capacity(index.len().min(MAX_QUERIES));
+            let (mut bytes, mut patterns, mut cells) = (0, 0, 0);
+            index.retain(|(_, source), (query, _)| {
+                let Some(q) = query.upgrade() else {
+                    return false;
+                };
+                bytes += source.capacity();
+                patterns += q.pattern_count();
+                cells += q.pattern_count() * q.capture_names().len();
+                if live.len() < MAX_QUERIES {
+                    live.push(q);
+                }
+                true
+            });
+            if live.is_empty() {
+                return;
+            }
+            if index.len() <= MAX_QUERIES
+                && bytes <= 128 * 1024
+                && patterns <= 2048
+                && cells <= 64 * 1024
+            {
+                drop(index);
+                self.live = live;
+                QUERIES.set(Some(self));
+                return;
+            }
+            self.live.clear();
+        }
+    }
+}
+
 struct Engine {
     pool: DocumentParserPool,
     languages: Arc<LanguageCoordinator>,
@@ -109,8 +179,9 @@ struct Engine {
 }
 
 impl Engine {
-    fn new(settings: config::WorkspaceSettings) -> Self {
+    fn new(settings: config::WorkspaceSettings, queries: &Queries) -> Self {
         let mut languages = LanguageCoordinator::new();
+        languages.compiled_queries = queries.index.clone();
         languages.configure_once(settings);
         Self {
             pool: languages.create_document_parser_pool(),
@@ -342,7 +413,24 @@ fn plan(
         return Err(());
     }
     let palette = Palette::load();
-    let mut engine = preferences::load().map(Engine::new);
+    let queries = QUERIES.take().unwrap_or_default();
+    let mut engine = preferences::load().map(|settings| Engine::new(settings, &queries));
+    let records = render(lang, name, text, mode, cancel, &palette, &mut engine)?;
+    if !cancel.is_cancelled() && !preferences::failed() {
+        queries.save();
+    }
+    Ok(records)
+}
+
+fn render(
+    lang: &str,
+    name: &str,
+    text: &str,
+    mode: u64,
+    cancel: &cancel::CancelToken,
+    palette: &Palette,
+    engine: &mut Option<Engine>,
+) -> Result<Vec<[u32; 3]>> {
     let candidate = if mode == 1 {
         Candidate::new(lang.to_owned())
     } else {
@@ -366,11 +454,11 @@ fn plan(
         let spans = engine
             .as_mut()
             .ok_or(())?
-            .analyze(candidate, text, false, &palette, cancel)?;
+            .analyze(candidate, text, false, palette, cancel)?;
         return view::ordinary(text, &spans);
     }
-    let host = match &mut engine {
-        Some(engine) => engine.analyze(candidate, text, true, &palette, cancel)?,
+    let host = match engine {
+        Some(engine) => engine.analyze(candidate, text, true, palette, cancel)?,
         None => Vec::new(),
     };
     view::diff(
@@ -379,7 +467,7 @@ fn plan(
         palette.signs,
         &host,
         |key, name, fragment| {
-            let Some(engine) = &mut engine else {
+            let Some(engine) = engine else {
                 return Ok(Vec::new());
             };
             if fragment.is_empty() || name.is_empty() {
@@ -388,7 +476,7 @@ fn plan(
             let Some(id) = engine.candidate(key, name, fragment, cancel)? else {
                 return Ok(Vec::new());
             };
-            engine.analyze(id, fragment, false, &palette, cancel)
+            engine.analyze(id, fragment, false, palette, cancel)
         },
         || cancel.is_cancelled(),
     )

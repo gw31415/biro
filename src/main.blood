@@ -80,10 +80,11 @@ pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Env } {
         return 2
     }
     let color = use_color(options.color)
+    let scratch = Scratch { words: [], escapes: std.bytes.Bytes.new() }
     let status: u8 = 0
     provide { Kakehashi } {
         for file in options.files {
-            let result = run_input(options, file, color) catch {
+            let result = run_input(options, file, color, mut scratch) catch {
                 std.sys.IoError { .. } => return io_error(),
             }
             if result is .BrokenPipe { return status }

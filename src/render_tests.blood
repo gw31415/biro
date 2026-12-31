@@ -1,5 +1,9 @@
 namespace biro
 
+priv fn clean(data: [u8]) -> bool {
+    scan(data).safe == data.len()
+}
+
 priv fn eligible(data: [u8]) -> bool {
     data.len() > 0 && clean(data)
 }
@@ -8,7 +12,7 @@ priv fn escape_chunk(data: [u8], final_chunk: bool, mut out: std.bytes.Bytes) ->
     let n = complete_prefix(data, final_chunk)
     let scratch = std.bytes.Bytes.new()
     provide { std.sys.Stdio.Capture } {
-        assert stream(data[0..n], mut scratch) ?? false
+        assert stream(data[0..n], scan(data[0..n]), mut scratch) ?? false
         out.push_bytes(std.sys.Stdio.Capture.stdout_bytes())
     }
     n
@@ -56,4 +60,63 @@ test "Bidi_Control escapes are independent of read boundaries" {
         "a\\u{61C}\\u{200E}\\u{200F}\\u{202A}\\u{202E}\\u{2066}\\u{2069}é🚀")
     assert eligible("\u{200D}\u{202F}\u{2065}\u{206A}💻")
     assert !eligible("X\u{202C}Y")
+}
+
+test "clean scan checks every SIMD lane and the scalar tail" {
+    let data = std.bytes.Bytes.new()
+    for offset in 0..65 {
+        for c in ["\u{80}", "\u{9F}", "\u{61C}", "\u{200E}", "\u{202E}", "\u{2069}", "\r", "\u{7F}"] {
+            data.clear()
+            // A safe E2 lead forces the UTF-8 vector path before the control.
+            data.push_str("€")
+            data.resize(3 + offset, 97)
+            data.push_str(c)
+            data.push_str("abcdefghijklmnopqrstuvwxyz0123456789")
+            assert !clean(data)
+        }
+        data.clear()
+        data.push_str("\r\n")
+        data.resize(2 + offset, 97)
+        data.push_str("日本語\u{200D}\u{202F}\u{206A}💻\r\n")
+        assert clean(data)
+    }
+}
+
+test "word scan skips TAB and LF and stops at CR, other controls and non-ASCII" {
+    let data: [u8; 8] = [9,10,32,126,9,10,32,126]
+    for position in 0..8 {
+        let original = data[position]
+        for b in 0..256 {
+            data[position] = b.to_u8()
+            let stops = word_stops(std.bytes.load_u64_le(data, 0))
+            if (b < 32 && b != 9 && b != 10) || b > 126 { assert stops.trailing_zeros() / 8 == position }
+            else { assert stops == 0 }
+        }
+        data[position] = original
+    }
+    expect_chunks("a\u{1b}ab1234567\t\nabcdefgh\n\t\u{7F}", "a\\x1Bab1234567\t\nabcdefgh\n\t\\x7F")
+}
+
+test "short Unicode fields separated by byte and bidi escapes at every split" {
+    expect_chunks(
+        "日本\u{0}ああ\u{1B}あ\u{202E}€€\u{1B}é🚀\u{9B}あいうえおかきくけこさしすせそ\u{61C}終",
+        "日本\\x00ああ\\x1Bあ\\u{202E}€€\\x1Bé🚀\\u{9B}あいうえおかきくけこさしすせそ\\u{61C}終"
+    )
+}
+
+test "CRLF between long Unicode lines never hides a control or a final CR" {
+    let data = std.bytes.Bytes.new()
+    for n in 46..51 {
+        data.clear()
+        data.push_str("日")
+        data.resize(n, 97)
+        data.push_str("\r\n本")
+        data.resize(2 * n + 2, 98)
+        data.push_str("\r")
+        assert !clean(data)
+        data.push_str("\n")
+        assert clean(data)
+        data.push_str("\u{202E}")
+        assert !clean(data)
+    }
 }

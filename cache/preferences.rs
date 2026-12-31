@@ -56,7 +56,7 @@ pub fn read_query(path: &Path) -> io::Result<String> {
     // A growing file cannot evade the reservation or produce a partial query.
     let size = meta.len().min(QUERY_LIMIT as u64) as usize;
     charge(size + 1)?;
-    let mut text = String::new();
+    let mut text = String::with_capacity(size + 1);
     file.take(size as u64 + 1).read_to_string(&mut text)?;
     if text.len() > size {
         fail();

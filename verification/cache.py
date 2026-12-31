@@ -1,16 +1,18 @@
-"""Exercise the private query cache across fresh invocations of the installed biro CLI."""
+"""Exercise the private query cache within and across invocations of the installed biro CLI."""
 import argparse
 from concurrent.futures import ThreadPoolExecutor
 import hashlib
 import os
 from pathlib import Path
 import re
+import select
 import shutil
 import stat
 import struct
 import subprocess
 import sys
 import tempfile
+import time
 
 from controls import SGR, plain_diff
 from probe import MIXED
@@ -18,6 +20,20 @@ from probe import MIXED
 CANARY = "biro_private_document_37ac91"
 RUST = 'fn main() { let ' + CANARY + ' = "🍣"; }\n'
 CHANGED = RUST.replace("🍣", "new value").replace("main", "different_function")
+
+
+def read_exact(fd, size, timeout=6):
+    deadline = time.monotonic() + timeout
+    data = bytearray()
+    while len(data) < size:
+        remaining = deadline - time.monotonic()
+        if remaining <= 0 or not select.select([fd], [], [], remaining)[0]:
+            raise TimeoutError(f"received {len(data)} of {size} bytes before stdin pause")
+        chunk = os.read(fd, size - len(data))
+        if not chunk:
+            raise EOFError(f"received {len(data)} of {size} bytes before stdin pause")
+        data.extend(chunk)
+    return bytes(data)
 
 
 def snapshot(directory):
@@ -142,7 +158,78 @@ def run(root, cached):
     query.write_text('"let" @comment\n')
     os.utime(query, ns=(stamp.st_atime_ns, stamp.st_mtime_ns))
     assert render(private) == RUST.replace("let", "\x1b[2mlet\x1b[0m").encode()
-    assert snapshot(cache).keys() - before.keys(), "query change did not produce a new key"
+    new_keys = snapshot(cache).keys() - before.keys()
+    assert new_keys, "query change did not produce a new key"
+
+    # Stdin blocks between operands. Removing the on-disk entry lets us
+    # distinguish compiled query reuse from a second compilation after Python.
+    source = root / "test.rs"
+    source.write_text(RUST)
+    other = root / "test.py"
+    other.write_text("def test(): pass\n")
+    python_query = isolated / "queries/python/highlights.scm"
+    python_query.parent.mkdir()
+    python_query.write_text('"def" @keyword\n')
+    first = RUST.replace("let", "\x1b[2mlet\x1b[0m").encode()
+    # A regex may expand far beyond its source. The capture quantifiers
+    # occupy a matrix of pattern_count * capture_count even for tiny queries.
+    padding = ";" + "a" * 46000 + "\n"
+    cases = [
+        ("reuse", None),
+        ("edit", None),
+        ("regex", '((identifier) @comment (#match? @comment "nomatch"))\n'),
+        ("patterns", "(identifier) @unused\n" * 513),
+        ("matrix", "".join(f"(identifier) @c{i}\n" for i in range(190))),
+        ("saturated", '"let" @comment\n' + padding),
+    ]
+    for case, replacement in cases:
+        if replacement:
+            before = snapshot(cache)
+            query.write_text(replacement)
+            first = render(private)
+            new_keys = snapshot(cache).keys() - before.keys()
+            assert new_keys, case
+        python_line = b"\x1b[35mdef\x1b[0m test(): pass\n"
+        cmd = [private, "--color=always", source, other, "-", source]
+        expected = (first, python_line)
+        expected_tail = RUST.replace("let", "\x1b[35mlet\x1b[0m").encode() if case == "edit" else first
+        python_keys = set()
+        if case == "saturated":
+            # Two Python queries fit together, but adding Rust exceeds
+            # 128 KiB. Rust should survive and both Python entries should go.
+            python_query.write_text('"def" @keyword\n' + padding)
+            python_query.with_name("bindings.scm").write_text("(identifier) @unused\n" + padding)
+            cmd = [private, "--color=always", other, source, "-", source]
+            expected = (python_line, first)
+        if case in ("reuse", "saturated"):
+            before_python = snapshot(cache)
+            assert render(private, other.read_text(), language="python") == python_line
+            python_keys = snapshot(cache).keys() - before_python.keys()
+            assert len(python_keys) == (2 if case == "saturated" else 1), case
+            cmd.append(other)
+            expected_tail += python_line
+        with subprocess.Popen(cmd, env=env, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                              stderr=subprocess.PIPE, bufsize=0) as proc:
+            try:
+                prefix = b"".join(expected)
+                assert read_exact(proc.stdout.fileno(), len(prefix)) == prefix, case
+                if case == "edit":
+                    query.write_text('"let" @keyword\n')
+                    os.utime(query, ns=(stamp.st_atime_ns, stamp.st_mtime_ns))
+                else:
+                    for key in new_keys | python_keys:
+                        (cache / key).unlink()
+                tail, err = proc.communicate(input=b"", timeout=6)
+            finally:
+                if proc.poll() is None:
+                    proc.kill()
+        assert proc.returncode == 0 and not err, err
+        assert tail == expected_tail, case
+        for key in python_keys:
+            assert (cache / key).exists() == (case == "saturated"), (case, key)
+        if case != "edit":
+            for key in new_keys:
+                assert (cache / key).exists() == (case not in ("reuse", "saturated")), case
 
     env["KAKEHASHI_DATA_DIR"] = str(data_dir)
 

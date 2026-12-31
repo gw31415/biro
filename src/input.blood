@@ -14,9 +14,15 @@ priv fn write_output(data: [u8]) -> bool needs { std.sys.Stdio } fails { std.sys
     true
 }
 
+// Each call writes only the current input's prefix. Highlighted output
+// has a separate per-document lifetime and can grow substantially larger.
+priv struct Scratch {
+    words: Vec<u32>,
+    escapes: std.bytes.Bytes,
+}
+
 priv struct Input {
     pending: std.bytes.Bytes,
-    output: std.bytes.Bytes,
     checked: u64,
     analyzing: bool,
 }
@@ -31,34 +37,30 @@ priv fn name_hint(file: Option<std.path.OsPath>) -> str {
     std.bytes.to_str(name) ?? "stdin"
 }
 
-priv fn advance_input(mut s: Input, count: u64, options: Options, file: Option<std.path.OsPath>) -> bool
+priv fn advance_input(mut s: Input, count: u64, options: Options, file: Option<std.path.OsPath>, mut scratch: Scratch) -> bool
     needs { std.sys.Stdio, Kakehashi }
     fails { std.sys.IoError } {
     let used = complete_prefix(s.pending, count == 0)
     // The checked prefix ends before any incomplete scalar or pending CR.
     // At most three bytes from the preceding read need reconsideration.
-    if s.analyzing && s.pending.len() <= DOCUMENT_LIMIT {
-        if clean(s.pending.view_range(s.checked, used)) {
-            s.checked = used
-            if count != 0 { return true }
-            if used == 0 { return true }
-            if !prepare(options, file, s.pending, mut s.output) {
-                std.sys.Stdio.eprintln("biro: highlighting unavailable")
-            }
-            if s.output.is_empty() { return write_output(s.pending)? }
-            return write_output(s.output)?
+    let initial = scan(s.pending.view_range(s.checked, used))
+    if s.analyzing && s.pending.len() <= DOCUMENT_LIMIT && initial.safe == used - s.checked {
+        s.checked = used
+        if count != 0 { return true }
+        if used == 0 { return true }
+        let output = std.bytes.Bytes.new()
+        if !prepare(options, file, s.pending, mut scratch.words, mut output) {
+            std.sys.Stdio.eprintln("biro: highlighting unavailable")
         }
+        if output.is_empty() { return write_output(s.pending)? }
+        return write_output(output)?
     }
     // Flush the verified prefix once on an unsafe or over-budget read.
     if s.checked != 0 {
         if !write_output(s.pending.view_range(0, s.checked))? { return false }
     }
     let tail = s.pending.view_range(s.checked, used)
-    let keep = if s.analyzing && s.pending.len() <= DOCUMENT_LIMIT {
-        stream_mixed(tail, mut s.output)?
-    } else {
-        stream(tail, mut s.output)?
-    }
+    let keep = stream(tail, initial, mut scratch.escapes)?
     s.checked = 0
     s.analyzing = false
     s.pending.consume(used)
@@ -68,12 +70,11 @@ priv fn advance_input(mut s: Input, count: u64, options: Options, file: Option<s
 @derive(Copy)
 priv enum InputResult { Done, BrokenPipe, ReadError }
 
-priv fn run_input(options: Options, file: Option<std.path.OsPath>, color: bool) -> InputResult
+priv fn run_input(options: Options, file: Option<std.path.OsPath>, color: bool, mut scratch: Scratch) -> InputResult
     needs { std.sys.Stdio, std.sys.Fs, Kakehashi }
     fails { std.sys.IoError } {
     let state = Input {
         pending: std.bytes.Bytes.with_capacity(READ_SIZE + 4),
-        output: std.bytes.Bytes.new(),
         checked: 0,
         analyzing: color,
     }
@@ -83,14 +84,14 @@ priv fn run_input(options: Options, file: Option<std.path.OsPath>, color: bool) 
         loop {
             let want = read_budget(state)
             let count = std.sys.Fs.read_some_max(fd, mut state.pending, want) catch { std.sys.IoError { .. } => return .ReadError }
-            if !advance_input(mut state, count, options, file)? { return .BrokenPipe }
+            if !advance_input(mut state, count, options, file, mut scratch)? { return .BrokenPipe }
             if count == 0 { break }
         }
     } else {
         loop {
             let want = read_budget(state)
             let count = std.sys.Stdio.read_in_max(mut state.pending, want) catch { std.sys.IoError { .. } => return .ReadError }
-            if !advance_input(mut state, count, options, file)? { return .BrokenPipe }
+            if !advance_input(mut state, count, options, file, mut scratch)? { return .BrokenPipe }
             if count == 0 { break }
         }
     }

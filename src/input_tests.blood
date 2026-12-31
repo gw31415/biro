@@ -12,20 +12,38 @@ test "probe one byte past the document limit, then stream with bounded reads" {
         provide { std.sys.Stdio.Capture } {
             let options = Options { explicit: false, files: [], color: .Always, language: "plaintext" }
             let bytes: Vec<u8> = Vec.filled(DOCUMENT_LIMIT, 65)
-            let s = Input { pending: std.bytes.Bytes.from_vec(move bytes), output: std.bytes.Bytes.new(), checked: 0, analyzing: true }
+            let scratch = Scratch { words: [], escapes: std.bytes.Bytes.new() }
+            let s = Input { pending: std.bytes.Bytes.from_vec(move bytes), checked: 0, analyzing: true }
             assert read_budget(s) == 1
-            assert advance_input(mut s, DOCUMENT_LIMIT, options, .None) ?? false
+            assert advance_input(mut s, DOCUMENT_LIMIT, options, .None, mut scratch) ?? false
             assert std.sys.Stdio.Capture.stdout_bytes().is_empty()
             s.pending.push_byte(13)
-            assert advance_input(mut s, 1, options, .None) ?? false
+            assert advance_input(mut s, 1, options, .None, mut scratch) ?? false
             assert read_budget(s) == READ_SIZE
             assert s.pending.len() == 1
             assert std.sys.Stdio.Capture.stdout_bytes().len() == DOCUMENT_LIMIT
             s.pending.push_byte(10)
-            assert advance_input(mut s, 1, options, .None) ?? false
+            assert advance_input(mut s, 1, options, .None, mut scratch) ?? false
             assert s.pending.is_empty()
             assert std.sys.Stdio.Capture.stdout_bytes().len() == DOCUMENT_LIMIT + 2
             assert std.sys.Stdio.Capture.stderr_bytes().is_empty()
         }
+    }
+}
+
+test "only the current document's tokens are read from reusable storage" {
+    provide { std.sys.Host, Kakehashi } {
+        let options = Options { explicit: true, files: [], color: .Always, language: "plaintext" }
+        let words: Vec<u32> = []
+        let out = std.bytes.Bytes.new()
+        assert prepare(options, .None, "larger", mut words, mut out)
+        assert words.len() == 36
+        words[0] = 123
+        assert prepare(options, .None, "a", mut words, mut out)
+        assert words.len() == 36
+        assert out.is_empty()
+        assert prepare(options, .None, "largest", mut words, mut out)
+        assert words.len() == 42
+        assert out.is_empty()
     }
 }

@@ -158,13 +158,19 @@ priv fn render(text: [u8], words: [u32], mut out: std.bytes.Bytes) {
     if cursor < text.len() { out.push_bytes(text[cursor..text.len()]) }
 }
 
-priv fn prepare(options: Options, file: Option<std.path.OsPath>, text: [u8], mut out: std.bytes.Bytes) -> bool
+priv fn prepare(options: Options, file: Option<std.path.OsPath>, text: [u8], mut words: Vec<u32>, mut out: std.bytes.Bytes) -> bool
     needs { Kakehashi } {
     // One style per source byte plus bounded zero-width controls.
-    let words: Vec<u32> = Vec.filled(3 * (text.len() + event_limit(text.len())), 0)
-    let count = Kakehashi.tokens(options.language, name_hint(file), text, mut words, mode(options))
+    let need = 3 * (text.len() + event_limit(text.len()))
+    // Drop the old allocation before growing. Only the returned prefix
+    // belongs to this document, even when a larger buffer is available.
+    if words.len() < need {
+        words = []
+        words = Vec.filled(need, 0)
+    }
+    let count = Kakehashi.tokens(options.language, name_hint(file), text, mut words[0..need], mode(options))
     if count == 0 { return true }
-    if count < 0 || count.to_u64() > words.len() { return false }
+    if count < 0 || count.to_u64() > need { return false }
     let plan = words[0..count.to_u64()]
     let .Some(n) = output_size(text, plan) else { return false }
     out.reserve(n)
