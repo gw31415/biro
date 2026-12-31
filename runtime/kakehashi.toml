@@ -1,0 +1,9 @@
+# Packaged kakehashi profile, resolved relative to this file.
+searchPaths = ["./", "${KAKEHASHI_DATA_DIR}"]
+
+[languages._]
+autoInstall = false
+
+[features."textDocument/semanticTokens".captureMappings.diff]
+"diff.plus" = "operator.declaration"
+"diff.minus" = "operator.deprecated"

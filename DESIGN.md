@@ -1,165 +1,144 @@
-# kakehashi-diff 設計書
+# biro 設計書
 
-**目的**　標準入力の unified diff を一段組のまま保ち、変更記号とコードの構文を端末上で見分けられるようにする。コマンド名は仮称。対象は Unix の UTF-8 端末。
-
-```sh
-diff -u old.rs new.rs | kakehashi-diff
-kakehashi-diff < changes.diff
-```
-
-## 1. 境界と公開契約
-
-```text
-差分の生成元 → stdin → [差分の認識 → 断片の抽出 → 装飾] → stdout → 端末・ファイル・任意のページャ
-                                      ↕
-                        kakehashi（Tree-sitter と semantic tokens）
-```
-
-生成元の知識、作業ディレクトリの探索、原本の取得は不要。ファイル名は言語判定のヒントに限る。表示側は端末幅を測らず、折り返し・スクロール・検索・キー入力・ページャ選択を下流に委ねる。左右分割、行番号欄、単語差分、テーマ設定、独自設定ファイル、常駐サービスは v1 の範囲外。
-
-```text
-kakehashi-diff [--color=auto|always|never]
-kakehashi-diff --help
-```
-
-- 既定の `auto` は stdout が TTY、`TERM` が `dumb` 以外、`NO_COLOR` が未設定または空のときだけ着色。明示した `always` / `never` が優先。入力が TTY でも EOF まで読む。
-- 無色時は §5 の表示用エスケープだけ行い、解析・プロセス起動を省く。出力は閲覧用。元のパッチは生成元で保存する。
-- stdout は表示結果だけ。`--help` 単独は使い方を stdout に出して終了。未知の引数、重複、位置引数は入力を読まず stderr と終了値 2。通常終了・空入力・構文色の省略・下流の EPIPE は 0。その他の stdin / stdout の入出力エラーは 1、診断は stderr。解析失敗は本文を失う理由にしない。
-- 本体では書き込み前に SIGPIPE を無視するか同等の処理を行い、write と flush の両方でエラーを判別する。stdout の EPIPE を検出したら入力を打ち切る。入力待ちの間に下流の生死は監視しない。子へのパイプ切断は解析失敗として扱う。
-- 本体は `PAGER` を読まず、ページャを起動せず、制御端末を開かない。端末を操作するエスケープ列は色の SGR に限る。
-
-### ページ送りが必要な場合
-
-利用者が選んだページャにパイプする。パイプの先に SGR を通す場合は `--color=always` を明示する。標準の `PAGER` と端末の状態を使って接続する例を末尾に示す。
-
-## 2. 小さな実装単位
-
-一つの実行ファイルに次の内部境界を置く。公開プラグイン API や汎用 RPC 基盤は設けない。
-
-| 単位 | 入出力 | 担当する処理 |
-|---|---|---|
-| Reader / Parser | バイト列 → 通常行、ヘッダ対、ハンク | 差分形式と上限 |
-| Projector | ハンク → 旧・新の仮想文書と元行の対応表 | 断片の作り方 |
-| TokenSource | `(basename, text) → [Span] または Unavailable` | kakehashi との通信、テスト用の代替実装 |
-| Renderer | 元行・行種別・Span・色の有無 → バイト列 | 配色と表示用エスケープ |
-
-`Span = (仮想行, 開始バイト, 終了バイト, 種別名)`、0 起点の半開区間。境界の外へ LSP の型や ANSI を持ち出さない。Parser と Renderer は I/O を注入できるようにし、解析なしでも単体で検証する。
-
-## 3. unified diff の読み方
-
-入力は LF で区切る。末尾の CRLF は一組の行末として扱い、最終行の改行の有無も保存する。構造はバイトで判定する。既に着色済みの入力は対象外で、制御列を実行しない。
-
-1. **探索**　行頭 `--- ` と直後の `+++ ` を対として認識し、旧・新のラベルを保存。先読みした行が不一致なら先頭だけを通常行にして次行を再判定する。前置きや未知の行は順序を変えずに出す。
-2. **ヘッダ後**　直後の `@@ -l[,n] +r[,m] @@`（末尾の説明も可）を読む。符号の後は ASCII 十進整数。省略した件数は 1、明示した 0 は 0。整数は検査付き u64。桁あふれ、両件数 0 は通常行に戻す。ハンク完了後も同じ対の次のハンクを許す。別の行なら対を破棄して探索から再判定。
-3. **ハンク内**　残数を空白で両側、`-` で旧側、`+` で新側から 1 引く。先頭 1 バイトだけが記号。例外として、両残数が正なら行末を除いて 0 バイトの行も共通行とし、記号幅は 0 とする。`--- x` や `+++ y` もこの状態では本文。行頭 `\ ` の注記は本文の直後に一つだけ許し、残数には含めない。注記の言語に依存しない。
-4. **確定**　両方が 0 になった時点で直ちに出力し、直後の注記があれば別途表示してから次のハンクを受ける。解析用には各本文行の末尾に常に LF を補う。注記による原本末尾の復元はしない。
-5. **破損**　残数が負になる行、未知の記号、不正な注記に出会ったら、保留部分を通常行として一度だけ出し、原因行を探索から再判定する。未完の EOF も保留部分を通常行として出す。壊れた残数が後続のヘッダを本文として消費した場合の完全な再同期は保証しない。
-
-ラベルは最初の TAB より前を取る。空白は残す。両端の二重引用符は一組外す。エスケープを必要とする名前（バックスラッシュを含むもの）、空、`/dev/null`、不正 UTF-8、制御文字、末尾要素が空・`.`・`..` の場合はその側のヒントなし。それ以外は最後の `/` より後だけを使い、URI 生成ライブラリで単一のパス要素として符号化する。ラベルの表示には元行を使う。ラベルがない側の行にも差分の色を付ける。
-
-### 資源の上限
-
-初期値は内部定数。通常行は逐次出力し、次の入力を待つ前に確定済みの出力をフラッシュする。ヘッダ候補 1 行の先読みとハンクの確定時だけ出力を保留する。
-
-- 物理行は行末込み 64 KiB、ハンクは見出しと内部注記込み 256 KiB かつ本文 4,096 行まで。ヘッダの数値に比例する領域を確保しない。入力全体を保持しない。
-- ハンク内で上限を超えたら保留を通常表示で一度出し、以降そのハンクは通常表示で流す。先頭の最大 2 バイトで本文・注記を識別し、残数と注記の可否だけ追跡する。両残数が 0 なら同じファイルの次のハンクから着色を再開。破損時は手順 5 に従う。
-- 物理行の上限を超える行はヘッダ・見出し候補にしない。小さなチャンクでエスケープしながら行末または EOF まで送り、行途中から探索しない。チャンクをまたぐ UTF-8 と CRLF の判定分だけ末尾を持ち越す。
-- 本文のどこかに不正 UTF-8、TAB 以外の制御文字（行末を除く）があればそのハンクの解析を省略し、差分の色だけを使う。
-
-## 4. 構文解析
-
-### 4.1 旧側と新側を混ぜない
-
-ハンクごとに、旧側を共通行と削除行、新側を共通行と追加行から組み立てる。各側で記号を外した本文と LF（記号なしの空行も LF のみ）を順に連結し、仮想行番号から元のハンク内行番号への表を持つ。説明・注記・行番号分の埋め草は入れない。空の側、ヒントのない側は解析を呼ばず、利用不能とする。離れたハンクを連結しない。
-
-```diff
---- old.rs
-+++ new.rs
-@@ -40,3 +40,3 @@
- fn f() {
--    let x = 1;
-+    let x = 2;
- }
-```
-
-本文の先頭を 0 とすると、旧の対応は `[0,1,3]`、新は `[0,2,3]`。削除は旧、追加は新、共通行は新側の結果を採る。新側全体が利用不能なら共通行は旧側を使う。新側が成功し特定行にトークンがない場合はそのまま。例えば新側の行番号 1（2 行目）の `let` はバイト区間 `[4,7)` で、元の追加行の `[5,8)` に戻る。
-
-ハンクの前で開いた複数行コメント、文字列、埋め込み言語、拡張子のないラベルでは誤判定や色の欠落がある。原本を読まないため、過去の差分や標準入力だけの利用でも同じ規則で動く。
-
-### 4.2 kakehashi との契約
-
-基準は **kakehashi v1.1.0**。解析用 Rust モジュールは非公開。公開されている標準入出力の LSP を使い、パーサの選定・ロード、クエリ、言語の推定、トークン抽出は kakehashi に一任する。独自の拡張子一覧や Tree-sitter の二重管理はしない。
-
-準備は表示処理と分ける。例えば Rust の場合は利用者があらかじめ `kakehashi language install rust` を実行する。信頼済みの実行ファイルと既定のデータ領域（または絶対パスの `KAKEHASHI_DATA_DIR`）に導入した資産を使う。ネイティブパーサは信頼境界内であり、プロセス分離はサンドボックスではない。
-
-1. 着色が必要な最初の解析時だけ、プロセスあたり最大 1 回、`kakehashi --config-file <絶対パス>` をシェルなしで起動。専用の一時ディレクトリ（0700）を子の cwd とワークスペースにする。ファイルは固定内容の `[languages._]` に続く `autoInstall = false` のみ。明示指定でユーザー・プロジェクト両方の暗黙設定を外す。起動前に設定を完全に書き終える。実行ファイルは信頼する絶対パスの PATH 要素から解決し、相対指定のデータ領域や一時領域の作成失敗では解析しない。差分本文は保存しない。
-2. stdio の `Content-Length` は JSON の UTF-8 バイト数。JSON-RPC 2.0 の `initialize` に一時領域の root URI、`initializationOptions.languages._.autoInstall=false`、`general.positionEncodings=["utf-16"]`、`textDocument.semanticTokens` の full、relative、標準種別一覧、修飾子一覧、複数行・重複非対応を渡す。動的登録、設定供給、refresh は要求しない。初期化中に `window/showMessage` のエラー（type 1）を受けたら、成功応答が続いても didOpen を送らずに解析を中止する。設定適用に失敗すると自動取得が有効な既定値に戻り得るためである。返答の serverInfo（name が `kakehashi`、version が `1.1.0`）、符号化（省略時 UTF-16）、full 対応（true またはオブジェクト）、legend を確認して `initialized`。v1 は確認済みの版だけ許可し、対応版追加は結合試験を条件にする。
-3. 旧、新の順に一側ずつ、一意の `file:///…/<通番>/<basename>` で `textDocument/didOpen`（`languageId="plaintext"`、version 1、text は断片）→ `textDocument/semanticTokens/full` → `textDocument/didClose`。実ファイルは作らない。`plaintext` で kakehashi の名前と内容による推定を使う。未完了の要求は一度に一つ。ID で応答を対応付ける。解析待ちの `ContentModified`（-32801）だけ同じ期限内で一度再要求する。
-4. 子の入出力は双方向で処理する。上記のエラー通知は受けた時点で以降の解析を打ち切る。ほかの通知は読み捨て、未対応のサーバー要求には -32601 を返す。子の stderr は端末に流さず破棄。full 応答が null、data が空配列、再試行対象外または再試行後の要求エラー、無効な Span の場合はその側を利用不能とする。未知のトークン名や修飾子で表示を壊さない。
-5. 通信ヘッダは 8 KiB、本文は 1 フレーム 8 MiB まで。初期化 1 秒、一側 250 ms、合計待ち時間 3 秒（単調時計で起動・送受信を含む解析区間だけを加算）。期限超過、フレーム破損、異常終了、起動失敗、非対応版では以後の解析を打ち切る。通知を含め 1 フレームずつ処理し、JSON のネストは 64 段まで。上限違反も解析打ち切りとする。残りは差分色で出力。
-6. 正常終了は `shutdown` 応答後に `exit`。shutdown 送信開始から 100 ms で終わらなければ強制終了し回収する。通信不能時・解析打ち切り・stdout エラー検出時・入力エラー時・割り込みでは待機中の通信を中断し、子を停止・回収する。いずれも一時領域を片付ける。強制終了不能な OS の待ちや本体の SIGKILL に対しては、回収時間や清掃を保証しない。
-
-### 4.3 位置の復元
-
-`data` を 5 整数ずつ `(deltaLine, deltaStart, length, tokenType, modifierBits)` として読む。最初の基準は (0,0)。行差を加算し、行差が 0 なら直前の**開始**列に、正なら列 0 に deltaStart を加える。length は UTF-16 コード単位。legend の添字で名前を引き、修飾子は描画に使わない。
-
-各行を一方向に走査し、開始と終了の UTF-16 位置を UTF-8 バイト位置に写す。TAB は 1 単位。結合文字は個別に数え、非 BMP 文字は 2 単位。画面上の桁幅は使わない。5 の倍数でない配列、負数・加算あふれ、行外・行末越え、サロゲートの途中、長さ 0、重複、legend 範囲外はその側全体を破棄する。検証が終わるまでハンクに構文色を挿入しない。
-
-## 5. 表示の規則
-
-- 追加の `+` は太字の緑、削除の `-` は太字の赤。トークンのない本文は追加なら緑、削除なら赤、共通なら端末既定色。ファイルヘッダ対は太字、ハンク見出しはシアン。注記と通常行は既定色。背景色は変えない。
-- 構文色は本文の該当区間だけを上書きする。keyword はマゼンタ、string / regexp は黄、number / enumMember はシアン、function / method / macro は青、type / class / struct / enum / interface は太字の青、comment は弱調、ほかは行の既定。区間終了時は行の色に戻す。記号は色が見えなくても残る。
-- 表示前に、入力由来の ESC・NUL・孤立 CR などの C0（TAB と行末を除く）、DEL、不正な UTF-8 バイトは `\xHH`、有効な UTF-8 の C1 は `\u{HH}` に可視化する。既存 ANSI の解釈・除去はしない。色の有無にかかわらず適用する。出力先は UTF-8 を想定し、文字の見た目の偽装全般までは防がない。
-- 自前の SGR は ESC、`[`、固定の数値列、`m` だけ。着色した行は行末の手前で必ずリセットし、改行なしの最終行も閉じる。**自前 SGR を除いた出力は無色出力に等しい**。エスケープ不要の入力では元のバイト列に一致する。
-
-## 6. 実装順と受け入れ試験
-
-1. Parser と無色描画を先に作り、任意のバイト列とチャンク境界で順序・行末・エスケープの不変条件を試す。
-2. 固定 Span を返す TokenSource で投影と色の合成を試す。続いて偽サーバーで時間・通信・異常系を制御する。
-3. 実際の kakehashi と導入済みパーサを使い、下表を満たす。配色以外の新機能はこの境界を維持できるものから個別に検討する。
-
-| 対象 | 入力・操作 | 合格条件 |
-|---|---|---|
-| 端末 | TTY、パイプ、`TERM=dumb`、`NO_COLOR`、明示指定、起動を記録する偽ページャ | §1 の着色規則どおり。本体からページャ起動 0 回。無色時は解析も 0 回 |
-| シェル例 | 未設定、オプション付き PAGER、空、cat、出力リダイレクト | 未設定時だけ less が候補。指定コマンドへ引数と stdin が届く。無効時は直結 |
-| 構造 | TAB 付き日時、引用した空白入り名、複数ファイル・ハンク、0 件・省略件数、空の共通行（空白 1 個と記号なし）、`---` 本文、両側の改行なし注記 | ヘッダと本文を区別。添字ずれ・行複製なし |
-| 復旧 | 途中 EOF、残数不整合、巨大な件数・行・ハンク、通常テキスト | 欠落・再出力なし。長い単一行でも保持量が入力長に比例しない。65,537 バイトの削除行を含むハンクの次の正常なハンクで着色再開 |
-| 投影 | §4.1 の例、異なる拡張子への変更、片側の解析失敗 | 旧新で独立した名前・本文。共通行は一度だけ表示 |
-| 位置 | 日本語、TAB、結合文字、絵文字、複数行で列差がリセット、逆順の legend、不正範囲 | 正しい部分文字列だけに構文色。壊れた側は破棄 |
-| 表示 | ESC を含む端末制御列、NUL、DEL、C1、CRLF、不正 UTF-8、最終 LF なし | 入力由来の ESC は 0 個。SGR 除去後の一致と行ごとのリセット |
-| 連携 | Rust 導入済み、別言語未導入、初期化中のエラー通知に続く成功応答、作業場所に干渉する設定、存在しないラベルのパス | Rust の予約語を着色。未導入時も差分表示。初期化エラー時の didOpen は 0 件。自動取得・外部言語サーバー起動・原本アクセスなし |
-| 障害 | 実行ファイル欠落、通知の連続、子の入力切断、停止、過大フレーム、`head -n 1` による stdout 切断、書き込み失敗 | 待ち時間上限を守り、再起動なし。子を回収し、§1 の終了値に従う |
-
-### 確認済みの前提と出典
-
-Linux x86-64 で kakehashi 1.1.0 と `kakehashi language install rust` の資産を使い、独立した LSP 試験で確認した。仮想 `lib.rs` の `fn f() { let s = "🍣"; let n = 1; }` に対して文字列が UTF-16 列 17・長さ 4、後続の `let` が列 23・長さ 3。別 URI の断片 `let n = 2;` でも keyword と number を取得。未導入の `.py` は自動取得無効の通知と空配列。§4.1 の旧新の断片でも両方の `let` が行 1・列 4・長さ 3 だった。
-
-付録の関数は擬似端末と代替コマンドで、未設定、引数付き、無色指定、dumb 端末、cat、空、リダイレクトの 7 ケースを確認した。これは解析経路とシェル接続の個別確認であり、上の CLI 試験は実装後に行う。
-
-- [kakehashi v1.1.0 の設定と CLI](https://github.com/atusy/kakehashi/blob/v1.1.0/docs/README.md) と [公開範囲](https://github.com/atusy/kakehashi/blob/v1.1.0/src/lib.rs)
-- [言語推定](https://github.com/atusy/kakehashi/blob/v1.1.0/src/lsp/lsp_impl/text_document/did_open.rs)、[応答と解析待ち](https://github.com/atusy/kakehashi/blob/v1.1.0/src/lsp/lsp_impl/text_document/semantic_tokens.rs)、[能力の宣言](https://github.com/atusy/kakehashi/blob/v1.1.0/src/lsp/lsp_impl/lifecycle.rs)
-- [LSP 3.17 Semantic Tokens](https://microsoft.github.io/language-server-protocol/specifications/lsp/3.17/specification/#textDocument_semanticTokens)、[POSIX diff](https://pubs.opengroup.org/onlinepubs/9799919799/utilities/diff.html)、[GNU unified format](https://www.gnu.org/software/diffutils/manual/html_node/Detailed-Unified.html)
-
-## 付録　標準のページャ設定を使う例
-
-接続は利用者のシェルの仕事になる。次は任意の POSIX sh の例。設定の追加や専用ラッパーのインストールは不要。
+**biro は Blood で実装する、標準出力向けのシンタックスハイライトフィルタ。** ファイルまたは標準入力の 1 文書を受け取り、kakehashi が返す semantic tokens に従って端末の文字色を付ける。実装前の設計と、解析経路の実測結果をまとめた。
 
 ```sh
-viewdiff() (
-    if [ ! -t 1 ] || [ -z "${PAGER-less}" ] || [ "${PAGER-}" = cat ]; then
-        exec kakehashi-diff
-    fi
-    color=always
-    if [ -n "${NO_COLOR-}" ] || [ "${TERM-}" = dumb ]; then color=never; fi
-    if [ "${PAGER+x}" = x ]; then
-        kakehashi-diff --color="$color" | sh -c "$PAGER"
-    elif command -v less >/dev/null 2>&1; then
-        kakehashi-diff --color="$color" | less -R
-    else
-        exec kakehashi-diff
-    fi
-)
-diff -u old.rs new.rs | viewdiff
+biro main.rs
+biro -l rust < snippet
+diff -u old.rs new.rs | biro -l diff
+biro changes.diff
 ```
 
-設定済みの `PAGER` はオプションを含む信頼済みのシェルコマンドとして扱う。入力内容をコマンドに埋め込まない。未設定時だけ `less -R` が候補。空文字・`cat`・リダイレクト時は直結。設定済みページャにオプションを足さず、`LESS` 等も書き換えない。SGR の扱いはページャ次第で、必要なら利用者が `PAGER='less -R'` または `NO_COLOR=1` を指定する。任意のコマンドを実行できるため、外部から渡された未検証の環境ではこの関数を使わない。パイプラインの終了値はシェルの通常規則に従う。
+**Diff も 1 文書、1 言語として扱う。** `-l diff` と `-l rust` は同じ経路を通る。差分に含まれるコードの解析には kakehashi の Language Injection を使う。実機で確認できた範囲は [§4](#4-diff-の扱い) と [検証記録](verification/RESULTS.md) に示す。
+
+## 1. 外部仕様
+
+```text
+biro [-l LANG | --language LANG] [--color=auto|always|never] [--] [FILE|-]
+biro -h | --help
+```
+
+| 入力 | kakehashi に渡す情報 |
+|---|---|
+| FILE | 仮想 URI にファイルの末尾名を付ける。言語未指定なら `languageId="plaintext"` で名前と内容からの推定を依頼 |
+| FILE なし、または `-` | stdin を EOF まで読む。仮想名は `stdin`。未指定なら同じ推定を使う。確実に指定したいときは `-l` |
+| `-l LANG` | ファイル名より優先し、kakehashi の言語 ID をそのまま渡す。`plaintext` は上記の推定を意味する |
+
+- 1 回 1 入力。引数で指定したファイルだけを開く。文書に書かれたパスを開かない。言語 ID は空、制御文字、パス区切り、単独の `.` と `..` を拒否する。別名や拡張子の一覧を CLI に持たない。
+- `auto` は stdout が TTY、`TERM` が `dumb` 以外、`NO_COLOR` が未設定または空のときだけ着色。明示的な `always` / `never` が優先。無色時は解析を省く。パイプに色を渡すには `--color=always` を使う。
+- stdout は表示結果だけ。エラーは stderr。入力由来の制御文字を可視化するため、閲覧用の出力となる。タブ、空白、行順、LF・CRLF、末尾改行の有無を保つ。
+- 端末幅の測定、改行の追加、検索、スクロール、ページャの選択と起動、差分の生成、原本の探索を行わない。テーマ、独自のユーザー設定、常駐サービスも設けない。
+
+| 終了値 | 条件 |
+|---|---|
+| 0 | 表示完了、空入力、構文色の省略、stdout の BrokenPipe、単独のヘルプ表示 |
+| 1 | 入力を開けない、読み取り失敗、BrokenPipe 以外の出力失敗 |
+| 2 | 未知のオプション、値の不足・不正、同種の指定の重複、複数入力、ヘルプと他の引数の併用。入力を読む前に終了 |
+
+解析結果が空・言語未対応・上限超過の場合は黙って無色表示する。着色を要求された経路で解析基盤の起動・初期化・通信・応答検証に失敗した場合は短い固定文を stderr に 1 度だけ出し、本文を無色で表示する。子のログや文書を診断に含めない。診断には `std.sys.Stdio.eprintln` を使い、stderr への書き込み失敗で本文の表示を中断しない。
+
+## 2. 実装の境界
+
+```text
+stdin / FILE → Input → Document ────────────────→ Renderer → stdout
+                           └→ TokenSource → Span[] ─┘
+                                   ↕ stdio LSP
+                               kakehashi
+                       言語判定・構文木・埋め込み・トークン
+```
+
+| Blood 内の単位 | 責務 |
+|---|---|
+| CLI / Input | 引数、端末判定、入力上限、ファイル名ヒント。ここで 1 文書を確定する |
+| TokenSource | `(name, languageId, text) → Spans / Empty / Failure`。子プロセス、LSP と座標変換を内包 |
+| Renderer | 元のバイト列と検証済み区間を先頭から走査し、固定の色と表示用エスケープを出力 |
+
+`Span` は元文書上の **UTF-8 バイト半開区間** と種別名・修飾子集合。Renderer に言語名、ファイル名、AST、LSP の数値 ID を渡さない。TokenSource は ANSI を生成しない。純粋な座標変換と描画は合成したトークンだけでテストできる。差分用の分岐、ハンク解析器、旧新の再構成、拡張用の外部プロトコルを足さない。
+
+### Blood の実装方針
+
+対象は Unix、最初の試験環境は Linux x86-64。Blood は開発初期のため [v0.0.28](https://github.com/anomalyco/blood/tree/v0.0.28) を基準に、言語と依存パッケージの版をそろえる。次は公開ソースで確認した実装候補。Blood でのビルド・動作確認は実装フェーズで行う。
+
+- [標準入出力](https://github.com/anomalyco/blood/blob/v0.0.28/std/sys/host.blood) は `std.sys.Stdio.is_tty(1)`、`read_in`、`write_out_no_sigpipe` を使う。ファイルと stdin は同じチャンク読み取り処理へ渡す。未検証入力はバイト列で保持し、UTF-8 確認後だけ解析用文字列にする。
+- [子プロセス](https://github.com/anomalyco/blood/blob/v0.0.28/std/sys/process/capture.blood) は `std.sys.spawn_io` と `IoChild`。stdin は Pipe、stdout は Capture、stderr は Null、独立したプロセスグループで起動する。ハンドルの所有者をセッション 1 個に限定し、最後に `wait` または `abort` で必ず一度消費する。
+- [pkg/jsonrpc](https://github.com/anomalyco/blood/tree/v0.0.28/pkg/jsonrpc) は JSON-RPC のメッセージを担当する。LSP の `Content-Length` フレームは別に実装する。コンパイラ内部の LSP 実装には依存しない。I/O の `needs` と `fails` は境界に寄せ、座標変換と色の決定はホスト機能に依存させない。
+
+## 3. 読み取りと解析
+
+### 3.1 入力の上限
+
+初版は **1 文書 1 MiB まで** を着色対象とする。文書全体の解析で複数行構文と埋め込み範囲を維持するため、着色時は EOF まで出力が遅れる。任意のバイト位置で分割して解析しない。
+
+- 無色時は最初からチャンクで表示する。着色時も 1 MiB + 1 バイトを確認したら保留分を一度だけ無色で出力し、残りも逐次表示する。長い単一行でも入力全体を確保しない。
+- 空入力、不正 UTF-8、TAB・LF・CRLF 以外の C0、DEL、C1 を含む入力は子を起動しない。表示規則は §5 のとおり。境界越しの CRLF と UTF-8 の未完部分だけ次へ持ち越す。
+- 解析の時間・サイズ制限は内部定数。無色へ切り替えても読み取りと出力のエラーを無視しない。
+
+### 3.2 kakehashi の起動
+
+基準は [kakehashi v1.1.0](https://github.com/atusy/kakehashi/tree/v1.1.0)。[解析用 Rust モジュール](https://github.com/atusy/kakehashi/blob/v1.1.0/src/lib.rs) は非公開なので標準入出力の LSP を使う。パーサ、クエリ、言語推定、埋め込みとトークン抽出の管理を kakehashi に任せる。
+
+1. 解析対象が確定してから、信頼する PATH の絶対パス要素で実行ファイルを解決する。1 回の呼び出しで子は最大 1 個。シェルを介さず `kakehashi --config-file <配布プロファイルの絶対パス>` を実行する。
+2. [runtime/](runtime/) を一式で `<prefix>/share/biro/` に配置し、インストール時に絶対パスを確定する。[kakehashi.toml](runtime/kakehashi.toml) は kakehashi 標準形式の配布資産。通常のユーザー・作業場所の設定を自動で読み込ませず、外部言語サーバーを設定しない。`searchPaths` はプロファイルのディレクトリと kakehashi のデータ領域。標準の `KAKEHASHI_DATA_DIR` を指定する場合は絶対パスを使う。
+3. 子の cwd と root URI は専用の空の一時ディレクトリ（0700）。文書は保存せず、仮想 `file:` URI に末尾名を単一の要素としてパーセント符号化する。無効な名前は `stdin` に置き換える。ファイル名は言語判定のヒントに限る。
+4. プロファイルと初期化オプションの両方で `languages._.autoInstall=false`。パーサの導入は表示前の別操作とする。配布プロファイルの欠落・読み込み不能、相対データ領域、一時領域の作成失敗では解析しない。実行ファイル、ネイティブパーサ、配布資産、環境は信頼する。プロセス分離によるサンドボックスは想定しない。
+
+### 3.3 LSP 通信
+
+1. `initialize` は `processId=null`、上記の root URI と初期化オプションを送る。位置は UTF-16、semantic tokens は relative、full、標準種別と修飾子一覧、重複と複数行は非対応。動的登録と refresh は要求しない。
+2. `serverInfo` が kakehashi 1.1.0、位置が UTF-16（省略可）、full が true またはオブジェクト、legend が使用可能なら `initialized`。対応版は結合試験を通して追加する。設定失敗後に既定値で起動し得るため、初期化中に `window/showMessage` のエラー（type 1）を受けたら成功応答が続いても文書を送らない。
+3. `textDocument/didOpen`（version 1、§1 の ID、本文）→ `textDocument/semanticTokens/full` → `textDocument/didClose`。未完の要求は一度に 1 個、応答は ID で照合。`ContentModified`（−32801）のみ期限内に 1 回再要求。正規の null 結果・空の `data` は Empty。エラーや不正応答は Failure。
+4. UTF-8 のバイト数を `Content-Length` にする。ヘッダ 8 KiB、本文 1 フレーム 8 MiB、JSON 深度は Blood のデコーダ上限まで。長さの欠落・重複・桁あふれ・超過は確保前に拒否する。エラー通知は解析中も受信時点で中止し、ほかの通知は捨て、未対応のサーバー要求には −32601 を返す。
+5. セッション開始から解析まで単調時計で 3 秒。子には終了猶予を含む 3.1 秒の `Command.timeout_ns` を設定。`write_some` の部分書き込み位置を保持し、WouldBlock では短い `read_stdout_within` を挟む。短い読み取り待ちの TimedOut は全体の期限内なら再試行する。通知の連続でも期限を更新しない。待機中の送受信量を制限し、未送信メッセージを無制限にためない。
+6. 正常時は `shutdown` の応答後に `exit` と stdin のクローズ。両メッセージは `params` キーを省略し、Blood の `encode_request_no_params_into` と `encode_notification_no_params_into` を使う。終了期限は shutdown 送信開始から 100 ms とセッション開始から 3.1 秒の早い方。終了応答待ちと送信にも同じ期限を適用する。短い読み取りで stdout を排出しつつ `try_wait` で終了を確認してから `wait` で消費する。期限超過・通信異常・割り込み検出時は未消費のハンドルを `abort` で回収する。一時領域を片付けてから描画。解析結果が確定した後の終了処理失敗では有効なトークンを残す。OS の停止や強制終了による清掃不能までは保証しない。
+
+## 4. Diff の扱い
+
+`diff` は kakehashi がロードする言語の一つ。追加・削除の着色とコードの構文色は **配布する 2 種類のデータ** で実現する。
+
+| 資産 | 役割 |
+|---|---|
+| [kakehashi.toml](runtime/kakehashi.toml) | 標準設定では空にマップされる `diff.plus` と `diff.minus` をそれぞれ `operator.declaration`、`operator.deprecated` に割り当てる |
+| [queries/diff/injections.scm](runtime/queries/diff/injections.scm) | 標準クエリを `;; extends` で拡張。旧名で削除行、新名で追加行と共通行の言語を選び、`#offset!` で記号 1 バイトを除いて各行を独立に解析 |
+
+例えば `+    let x = 2;` では、実機から `+    ` に `operator.declaration`、`let` に `keyword`、`2` に `number` が返った。biro は返された順に色を当てる。表示のために既存の LSP 修飾子を転用するため、別言語が同じ組を返した場合も同色になる。配布プロファイルはこの表示専用とする。
+
+**初版の範囲**　通常の `diff -u` が生成する、ヘッダと本文が `source` 直下で並ぶ形式を対象にした。未引用の小文字 `.rs` / `.py` と TAB 区切りの日時に対応。ほかの拡張子は基本の差分色のみ。これは差分内の埋め込みに限った制約で、単独のソースは導入済みの各言語が対象。言語追加時はクエリにパターンと試験を追加し、Blood の処理は変更しない。
+
+**制約**　既定の Diff クエリだけではコードを解析しない。今回の `@injection.filename` の試験でも拡張子からの自動解決は確認できなかった。行ごとの注入では複数行コメントや関数定義の文脈が失われる。`injection.combined` は同じ言語とパターンの別ハンクまで結合するため採用しない。引用付きラベル、別の構文木形状、ヘッダと紛らわしい本文などでは誤着色し得る。旧新それぞれの原本に相当する正確な解析は保証しない。
+
+## 5. トークンから表示へ
+
+[LSP 3.17 の形式](https://microsoft.github.io/language-server-protocol/specifications/lsp/3.17/specification/#textDocument_semanticTokens) に従い、5 整数 `(deltaLine, deltaStart, length, typeIndex, modifierBits)` を復元する。
+
+- 初期位置は (0, 0)。行差を加え、同じ行なら直前の**開始列**、改行後なら 0 を基準に列差を加える。長さと列は UTF-16 コード単位。TAB は 1、非 BMP 文字は 2。各行を前から走査し、行末を除く範囲で元の UTF-8 バイト位置に変換する。
+- 種別と修飾子は応答の legend を使って名前に戻す。5 の倍数でない配列、不正な整数、桁あふれ、長さ 0、行外、行末越え、サロゲートの途中、重複、legend 範囲外では全区間を破棄する。文書を出し始める前に検証を終える。
+- 固定の色表を使う。`operator.declaration` は緑、`operator.deprecated` は赤（両方なら赤優先）。keyword はマゼンタ、string / regexp は黄、number / decorator はシアン、function / method / macro は青、型は太字の青、comment は弱調。その他は既定色。装飾区間の直後にリセットし、改行のない最終行でも閉じる。
+- 入力中の ESC、NUL、孤立 CR などの C0（TAB と行末を除く）、DEL、不正な UTF-8 の各バイトは `\xHH`、UTF-8 として有効な C1 は `\u{HH}` に可視化。無色でも適用する。端末に渡す制御列は固定の SGR だけ。**出力から自前の SGR を除くと無色出力と一致する。**
+- stdout の BrokenPipe を検出した時点で読み取り・描画を終える。子への BrokenPipe は解析失敗として扱う。下流の切断を入力待ちの間に監視する機能は持たない。
+
+## 6. fish での合成
+
+任意の利用例。どちらも本体には組み込まない。
+
+```fish
+source examples/idiff.fish
+source examples/bview.fish
+idiff old.rs new.rs
+bview main.rs
+diff -u old.rs new.rs | bview -l diff
+```
+
+- [idiff](examples/idiff.fish) は 2 つのファイル名を受け、`diff -u --` と `biro -l diff` を合成する。通常は差分なし 0、差分あり 1、差分生成に失敗すれば生成元の終了値を返す。biro の失敗は 2。出力をさらにパイプすると既定では無色。
+- [bview](examples/bview.fish) は言語・ファイル引数を受け、端末上でページャに渡すときだけ `--color` を補う。信頼する `PAGER` を引数付きシェルコマンドとして使い、未設定時だけ `less -R` を候補とする。空、`cat`、未設定で less がない場合、stdout が非 TTY の場合は直結。`NO_COLOR` と `TERM=dumb` を尊重する。`LESS` などの環境設定は上書きしない。任意のコマンド実行を許すため、未検証の `PAGER` では使わない。SGR の解釈は選択したページャに委ねる。
+
+## 7. 実装時の合格条件
+
+| 段階 | 試験 |
+|---|---|
+| Blood の入出力 | FILE と stdin、`--`、空入力、複数引数、TTY とパイプ、色指定の優先順位。無色時と上限超過時は子の起動 0 回 |
+| 描画 | 全チャンク境界、CRLF、改行なし、ESC、C1、不正 UTF-8、1 MiB 前後で欠落・重複なし。SGR 除去後の一致 |
+| TokenSource | 偽サーバーで UTF-16、結合文字、絵文字、legend 並べ替え、異常な配列、初期化エラー後の成功応答、通知連続、送信の一時停止、shutdown 無応答、exit 後停止、巨大フレーム、途中切断を再現。失敗時も本文を保持。終了猶予の超過で abort に進み子を回収 |
+| 結合 | [検証ケース](verification/probe.py) を Blood の出力で再確認する。通常の言語と Diff のどちらも didOpen は 1 回。読み込むプロファイルを固定し、未導入の言語で自動取得や外部サーバー起動なし |
+| UNIX の合成 | 下流を早期終了して BrokenPipe を確認。偽ページャで起動元・引数・終了値を検査し、本体のページャ起動 0 回を確認 |
+
+[実測と再現方法](verification/RESULTS.md) · [敵対的レビュー記録](REVIEW.md)
