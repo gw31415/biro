@@ -62,7 +62,7 @@ impl Line {
 }
 
 fn valid_style(s: u32) -> bool {
-    s >> 30 == 0
+    s >> 31 == 0
         && match (s >> 24) & 3 {
             0 => s & 0xffffff == 0,
             1 => s & 0xffff00 == 0,
@@ -152,7 +152,7 @@ pub fn ordinary(text: &str, spans: &[Span]) -> Result<Vec<[u32; 3]>, ()> {
     // Round each edge forward to the next grapheme boundary. This assigns
     // the entire cluster the style of its first scalar, even if multiple
     // token edges fall inside it. Adjacent ASCII scalars are safe here:
-    // decode never places an edge between CR and LF.
+    // capture clipping never places an edge between CR and LF.
     let mut clusters = text.grapheme_indices(true);
     let mut boundary = 0;
     let mut align = |edge: usize| {
@@ -196,17 +196,17 @@ fn emit(out: &mut Vec<[u32; 3]>, start: usize, end: usize, style: u32) -> Result
     Ok(())
 }
 
-fn style_at(spans: &mut &[Span], pos: usize) -> u32 {
+fn style_at(spans: &mut &[Span], pos: usize) -> Option<u32> {
     while let Some(s) = spans.first() {
         if pos < s.start {
-            return 0;
+            return None;
         }
         if pos < s.end {
-            return s.style;
+            return Some(s.style);
         }
         *spans = &spans[1..];
     }
-    0
+    None
 }
 
 pub fn diff(
@@ -284,13 +284,11 @@ pub fn diff(
             let style = if offset == 0 && matches!(line.kind, Delete | Add) {
                 signs[usize::from(line.kind == Add)]
             } else {
-                let parent = style_at(&mut host, pos);
-                let token = if parent != 0 {
-                    parent
-                } else {
-                    style_at(&mut syntax, pos)
-                };
-                token | style_at(&mut marks, pos)
+                // A clear in the host masks syntax, never a changed grapheme.
+                let token = style_at(&mut host, pos)
+                    .or_else(|| style_at(&mut syntax, pos))
+                    .unwrap_or(0);
+                token | style_at(&mut marks, pos).unwrap_or(0)
             };
             emit(&mut out, pos, pos + cluster.len(), style)?;
         }
@@ -389,6 +387,37 @@ mod tests {
         assert_eq!(
             ordinary(text, &spans).unwrap(),
             [[0, end as u32, RED], [(end + 1) as u32, 3, RED],]
+        );
+    }
+    #[test]
+    fn host_clear_masks_projection_but_not_marks() {
+        let s = format!("{HEADER}@@ -1 +1 @@\n-let x = 1;\n+let x = 2;\n");
+        let start = s.find("+let").unwrap() + 1;
+        let out = diff(
+            &s,
+            false,
+            [0; 2],
+            &[Span {
+                start,
+                end: start + 10,
+                style: 0,
+            }],
+            |_, _, text| {
+                Ok(vec![Span {
+                    start: 0,
+                    end: text.len(),
+                    style: GREEN,
+                }])
+            },
+            || false,
+        )
+        .unwrap();
+        assert_eq!(
+            out.iter()
+                .filter(|r| r[0] >= start as u32)
+                .copied()
+                .collect::<Vec<_>>(),
+            [[start as u32 + 8, 1, UNDERLINE]]
         );
     }
     #[test]

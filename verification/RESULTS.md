@@ -22,17 +22,20 @@ make test
 
 ```sh
 export KAKEHASHI_DATA_DIR="$(mktemp -d)"
-for lang in diff rust python javascript typescript go cpp bash make; do
+for lang in diff rust python javascript typescript go cpp bash make markdown markdown_inline html css json toml lua; do
     kakehashi language install "$lang" || exit 1
 done
-# 任意の TOML → Lua 試験を含める場合
-kakehashi language install toml
-kakehashi language install lua
 make integration
 make bench
 ```
 
-`make integration` は [CLI 結合試験](cli.py)（`--real`）、[言語注入の試験](injection.py)、[TOML から Lua への注入試験](toml.py)、[キャッシュ試験](cache.py)を行う。言語判定、改名、共通行の新側の色、差分パーサなしの表示、テーマ、外部コマンドの不使用、破損キャッシュの再生成と並行書き込みなどを確認する。
+`html` の導入時に継承元の `html_tags` クエリも入る。一部の試験は必要な言語がないと省略されるため、上記の言語をすべて導入してから実行する。
+
+`make integration` は [CLI 結合試験](cli.py)（`--real`）、[TOML と JSON の本文判定](detection.py)、[キャプチャの試験](capture.py)、[言語資産の試験](asset_safety.py)、[言語注入の試験](injection.py)、[TOML から Lua への注入試験](toml.py)、[キャッシュ試験](cache.py)を行う。言語判定、改名、共通行の新側の色、差分パーサなしの表示、テーマ、外部コマンドの不使用、破損キャッシュの再生成と並行書き込みなどを確認する。
+
+`verification/capture.py` は Markdown の見出しと強調の重なり、リンクのラベルと URL、テーマの継承と解除、コードフェンス、HTML 内の JavaScript が引用記号まで着色しないことを確認する。差分の増減記号、クエリの優先順位と範囲調整、着色と埋め込みの祖先述語による上限超過も検査する。
+
+`verification/asset_safety.py` はパーサの探索順、未導入とリンク切れの違い、長い埋め込み言語名、設定ファイルの権限と FIFO、未使用の `bindings` クエリの破損や欠損を検査する。
 
 `verification/injection.py` は一時的なユーザー設定で Rust の文字列や差分の追加行に Python を注入し、設定とクエリの変更が出力に反映されるかを検査する。`verification/toml.py` は TOML と Lua のパーサが両方ある場合だけ実行する。`#lua-match?` で `lua_` から始まるキーを選び、単一引用符の文字列と三重引用符の複数行文字列（LF、CRLF）について、注入の有無と通常のキーの色を原文と統一差分の両方で照合する。どちらの試験も引数に検証対象の実行ファイルを指定できる。
 
@@ -43,6 +46,41 @@ python3 -B verification/fish.py
 ```
 
 ### 基準版との比較
+
+[比較スクリプト](speed.py)の `BEFORE` に基準版 `647d282`、`AFTER` に現行版の実行ファイルのパスを指定する。上で設定した `KAKEHASHI_DATA_DIR` を両版で共有する。
+
+```sh
+python3 -B verification/speed.py BEFORE AFTER --cases captures rust-macros -n 21
+```
+
+Rust、差分、Markdown と埋め込み言語、マクロを多く含む Rust を標準入力から渡す。測定前に両版のキャッシュを温め、装飾を除いた原文と期待する色を照合する。Markdown の装飾の追加と `println!` の色の変更を区別して検査する。実行順を交互に入れ替えて各 21 回、起動を含む経過時間と CPU 時間を測る。測定時の出力先は `/dev/null` とする。
+
+#### キャプチャから直接着色した場合の測定結果
+
+各環境で両版に同じ言語資産を使った。表は上記の手順で測った 21 組の経過時間の中央値をミリ秒で示す。
+
+- Linux は Debian 13 x86-64、Blood 0.0.28、Rust 1.98.0。
+- Mac は Apple M3、macOS 27.3 arm64、Blood 0.0.23、Rust 1.100.1。
+
+| 入力 | Linux 基準版 | Linux 現行版 | Mac 基準版 | Mac 現行版 |
+|---|---:|---:|---:|---:|
+| `rust-small` | 5.307 | 4.814 | 11.603 | 12.239 |
+| `diff-auto` | 6.978 | 6.344 | 12.143 | 11.145 |
+| `diff1000` | 18.253 | 14.684 | 33.909 | 28.131 |
+| `comment` | 24.604 | 21.814 | 41.263 | 39.970 |
+| `rust5000` | 112.567 | 74.168 | 112.630 | 78.379 |
+| `md` | 8.370 | 6.541 | 23.572 | 16.854 |
+| `md100` | 23.168 | 29.021 | 39.788 | 36.963 |
+| `md-html-js` | 10.160 | 14.132 | 30.287 | 31.075 |
+| `rust-macros` | 347.762 | 382.084 | 318.070 | 360.785 |
+
+差分の 2 例と Rust の 5,000 行（`rust5000`）では両環境で経過時間が短くなった。短い Rust は Mac でやや長くなった。
+
+現行版は基準版で省かれていた Markdown の見出しや強調、リンクも装飾する。HTML 内の JavaScript を含む `md-html-js` は両環境で経過時間が延びた。Markdown を 100 回繰り返す `md100` は Linux で延び、Mac で短くなった。CPU 時間の中央値は Linux で 35.509 → 28.552 ms、Mac で 43.084 → 29.897 ms だった。
+
+埋め込みの多い `rust-macros`（`println!` を 5,000 回）は両環境で経過時間が延びた。CPU 時間の中央値は Linux で 580.554 → 428.883 ms、Mac で 418.855 → 336.740 ms に減った。今回の測定では経過時間が延びた原因を切り分けていない。測定値は実行環境や負荷によって変わる。
+
+#### バイト転送
 
 現行版のバイト転送は [cfb6acc との比較](../research/throughput/bytes.md)を参照。
 

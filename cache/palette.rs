@@ -1,5 +1,4 @@
 //! Numeric styles only. Neither theme strings nor terminal sequences cross the ABI.
-use crate::analysis::LEGEND_TYPES;
 use serde_json::Value;
 use std::io::Read;
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
@@ -11,6 +10,7 @@ const BOLD: u32 = 1 << 26;
 const DIM: u32 = 1 << 27;
 const ITALIC: u32 = 1 << 28;
 const UNDERLINE: u32 = 1 << 29;
+const STRIKE: u32 = 1 << 30;
 const BLUE: u32 = ANSI | 4;
 const TYPE: u32 = BOLD | BLUE;
 const STRING: u32 = ANSI | 3;
@@ -18,32 +18,57 @@ const NUMBER: u32 = ANSI | 6;
 
 pub struct Palette {
     pub signs: [u32; 2],
-    pub semantic: [u32; LEGEND_TYPES.len()],
+    config: Value,
 }
 
 impl Palette {
     pub fn load() -> Self {
-        // Pinned to analysis/semantic/legend.rs by build.py. Signs belong
-        // to verified patch rows only, never to semantic operator modifiers.
         let config = read_config().unwrap_or_default();
         let theme = &config["theme"];
         let lookup = |key: &str| theme.get(key).and_then(style);
         let sign = |key, fallback| lookup(key).or_else(|| lookup("diff")).unwrap_or(fallback);
         Self {
             signs: [sign("diff.minus", ANSI | 1), sign("diff.plus", ANSI | 2)],
-            semantic: std::array::from_fn(|i| {
-                let key = LEGEND_TYPES[i].as_str();
-                lookup(key).unwrap_or(match key {
-                    "comment" => DIM,
-                    "keyword" => ANSI | 5,
-                    "string" | "regexp" => STRING,
-                    "number" | "decorator" => NUMBER,
-                    "type" | "struct" | "class" | "interface" | "enum" | "typeParameter" => TYPE,
-                    "function" | "method" | "macro" => BLUE,
-                    _ => 0,
-                })
-            }),
+            config,
         }
+    }
+
+    pub fn capture(&self, name: &str) -> Option<u32> {
+        match name.split('.').next()? {
+            // diff signs are reserved for validated patch rows.
+            "diff" | "spell" | "nospell" | "conceal" => return None,
+            "none" => return Some(0),
+            key if key.starts_with('_') => return None,
+            _ => {}
+        }
+        let theme = &self.config["theme"];
+        hierarchy(name, |key| theme.get(key).and_then(style)).or_else(|| {
+            hierarchy(name, |key| {
+                Some(match key {
+                    "comment" | "markup.quote" => DIM,
+                    "keyword" | "boolean" => ANSI | 5,
+                    "string" | "regexp" | "character" | "markup.raw" => STRING,
+                    "number" | "attribute" | "markup.list" => NUMBER,
+                    "type" | "tag" | "markup.heading" => TYPE,
+                    "function" | "constructor" | "keyword.directive" => BLUE,
+                    "markup.strong" => BOLD,
+                    "markup.italic" => ITALIC,
+                    "markup.underline" => UNDERLINE,
+                    "markup.strikethrough" => STRIKE,
+                    "markup.link" => UNDERLINE | NUMBER,
+                    _ => return None,
+                })
+            })
+        })
+    }
+}
+
+fn hierarchy(mut name: &str, lookup: impl Fn(&str) -> Option<u32>) -> Option<u32> {
+    loop {
+        if let Some(value) = lookup(name) {
+            return Some(value);
+        }
+        name = name.rsplit_once('.')?.0;
     }
 }
 
@@ -113,7 +138,12 @@ fn style(value: &Value) -> Option<u32> {
     if let Some(c) = value.get("color") {
         result = color(c)?;
     }
-    for (name, bit) in [("bold", BOLD), ("italic", ITALIC), ("underline", UNDERLINE)] {
+    for (name, bit) in [
+        ("bold", BOLD),
+        ("italic", ITALIC),
+        ("underline", UNDERLINE),
+        ("strikethrough", STRIKE),
+    ] {
         if let Some(flag) = value.get(name)
             && flag.as_bool()?
         {

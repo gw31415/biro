@@ -63,14 +63,23 @@ def check_inheritance(home, data):
         base.write_text('[languages.rust]\nqueries = [' + ', '.join([host] + [entry] * count) + ']\n')
         render(exhausted=count == 33)
 
-    # Every hop to the underlying parser must share the language load budget.
-    for count in (2, 33):
+    # Only the requested language spends the document load budget.
+    for count in (2, 32, 33):
         parent = "rust"
         with base.open("w") as f:
             for i in range(count):
                 f.write(f'[languages.derived{i}]\nbase = "{parent}"\n')
                 parent = f"derived{i}"
-        render(parent, exhausted=count == 33)
+        render()
+        render(parent, exhausted=count >= 32)  # The parser itself costs one load.
+
+    # Excessive config expansion discards the settings but leaves defaults usable.
+    env["KAKEHASHI_DATA_DIR"] = str(data)
+    with base.open("a") as f:
+        f.write('[languages.rust]\nparser = "absent.so"\n')
+        for i in range(33, 129):
+            f.write(f'[languages.derived{i}]\nbase = "derived{i - 1}"\n')
+    render()
 
 
 def check(home, data):
@@ -178,6 +187,25 @@ def check(home, data):
             f.write(f"[languages.unrelated{i}]\n")
     query.write_text(RULE.replace("python", "biroguest"))
     render(RUST, True)
+    # An injected alias must retain its own query over the base grammar.
+    with settings.open("a") as f:
+        f.write('[languages.embedded]\nbase = "python"\n'
+                'queries = [{ path = "guest.scm", kind = "highlights" }]\n')
+    (config / "guest.scm").write_text('"def" @number\n')
+    query.write_text(RULE.replace("python", "embedded"))
+    assert b"\x1b[36mdef\x1b[0m" in render(RUST, False)
+
+    # Direct resolution wins even if the normalized token (py → python)
+    # would try to open an invalid parser.
+    with settings.open("a") as f:
+        f.write('[languages.py]\nbase = "rust"\n'
+                'queries = [{ path = "guest.scm", kind = "highlights" }]\n'
+                '[languages.python]\nparser = "unused.so"\n')
+    (config / "guest.scm").write_text('(identifier) @keyword\n')
+    (config / "unused.so").write_bytes(b"invalid")
+    query.write_text(RULE.replace("python", "py"))
+    assert b"\x1b[35mexample\x1b[0m" in render(RUST, True)
+
     query.unlink()
     os.mkfifo(query)
     unavailable = b"biro: highlighting unavailable\n"

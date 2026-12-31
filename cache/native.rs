@@ -1,26 +1,41 @@
-// Built as src/native.rs in kakehashi 1.1.0. Use its private modules directly so
-// a one-document invocation needs no server, request dispatch or async runtime.
+//! One-shot static library built alongside pristine kakehashi sources.
 #![allow(dead_code, unused_imports)]
-mod analysis;
-mod cancel;
-// The CLI is synchronous. Run the engine's single work unit inline, so
-// worker panics reach the FFI boundary and no executor threads are started.
-// Upstream still parallelizes sufficiently large injection batches via Rayon.
-mod compute_pool {
-    pub struct ComputePool;
-    impl ComputePool {
-        pub fn thread_count(&self) -> usize {
-            1
-        }
-        pub async fn run<T>(
-            &self,
-            _: Option<crate::cancel::CancelToken>,
-            work: impl FnOnce() -> T,
-        ) -> Option<T> {
-            Some(work())
+mod analysis {
+    pub mod offset_calculator;
+}
+mod lsp {
+    pub mod lsp_impl {
+        pub mod kakehashi {
+            mod node {
+                pub(super) mod injection_stack;
+                mod lookup;
+            }
+
+            pub(crate) fn walk(
+                languages: &crate::LanguageCoordinator,
+                id: &str,
+                text: &str,
+                tree: &tree_sitter::Tree,
+                cancel: &crate::cancel::CancelToken,
+                visit: &mut dyn FnMut(&str, &tree_sitter::Tree, usize),
+            ) {
+                // Incomplete walks include missing optional guests. Callers track
+                // observable errors separately and retain successful layers.
+                node::injection_stack::walk_document_layers(
+                    languages,
+                    id,
+                    text,
+                    tree,
+                    None,
+                    Some(cancel),
+                    visit,
+                );
+            }
         }
     }
 }
+mod cancel;
+mod capture;
 mod config;
 mod deprecation;
 mod document;
@@ -30,7 +45,6 @@ mod install;
 mod language;
 mod palette;
 mod preferences;
-#[path = "lsp/settings.rs"]
 mod settings;
 mod text;
 mod view;
@@ -38,7 +52,6 @@ mod view;
 use language::{DocumentParserPool, LanguageCoordinator, LanguageEvent, LanguageLogLevel};
 use palette::Palette;
 use std::{collections::HashMap, sync::Arc};
-use tower_lsp_server::ls_types::{SemanticToken, SemanticTokensResult};
 use view::Span;
 
 const BUDGET: std::time::Duration = std::time::Duration::from_secs(3);
@@ -173,21 +186,20 @@ impl Queries {
 
 struct Engine {
     pool: DocumentParserPool,
-    languages: Arc<LanguageCoordinator>,
+    languages: LanguageCoordinator,
     sides: HashMap<usize, url::Url>,
-    tokens_left: usize,
+    captures: capture::Captures,
 }
 
 impl Engine {
     fn new(settings: config::WorkspaceSettings, queries: &Queries) -> Self {
         let mut languages = LanguageCoordinator::new();
-        languages.compiled_queries = queries.index.clone();
-        languages.configure_once(settings);
+        languages.configure_once(settings, queries.index.clone());
         Self {
             pool: languages.create_document_parser_pool(),
-            languages: Arc::new(languages),
+            languages,
             sides: HashMap::new(),
-            tokens_left: MAX_INPUT,
+            captures: capture::Captures::default(),
         }
     }
 
@@ -218,7 +230,7 @@ impl Engine {
                 }));
             }
             check_events(&load.events)?;
-            if self.failed()
+            if preferences::failed()
                 || cancel.is_cancelled()
                 || load.events.iter().any(|event| {
                     matches!(
@@ -259,38 +271,15 @@ impl Engine {
         // to a different grammar left loaded by a previously visited hunk.
         let load = load.unwrap_or_else(|| self.languages.ensure_language_loaded(&id));
         check_events(&load.events)?;
-        if self.failed() || cancel.is_cancelled() {
+        if preferences::failed() || cancel.is_cancelled() {
             return Err(());
         }
-        // Missing parsers and queries are normal. Failed dynamic linking or
-        // a wholly unusable installed query is an error. Retain partial queries.
-        // The outer diff already has its own marker styles. Run only its injection
-        // queries. An injection-only host also works without highlights.scm.
-        let highlight = self.languages.highlight_query(&id).filter(|_| !outer_diff);
-        let query = if let Some(query) = highlight {
-            query
-        } else if load.success && self.languages.injection_query(&id).is_some() {
-            let language = self
-                .languages
-                .language_registry_for_parallel()
-                .get(&id)
-                .ok_or(())?;
-            Arc::new(tree_sitter::Query::new(&language, "").map_err(|_| ())?)
-        } else {
-            if outer_diff {
-                return Ok(Vec::new());
-            }
-            for event in &load.events {
-                if let LanguageEvent::Log { level, .. } = event {
-                    match level {
-                        LanguageLogLevel::Error => return Err(()),
-                        LanguageLogLevel::Warning if load.success => return Err(()),
-                        _ => {}
-                    }
-                }
-            }
+        if !load.success
+            || ((outer_diff || self.languages.highlight_query(&id).is_none())
+                && self.languages.injection_query(&id).is_none())
+        {
             return Ok(Vec::new());
-        };
+        }
         let mut parser = self.pool.acquire(&id).ok_or(())?;
         let tree =
             language::injection::parse_with_deadline(&mut parser, source, None, cancel.deadline)
@@ -302,89 +291,16 @@ impl Engine {
                 return Ok(Vec::new());
             }
         }
-        let result = futures::FutureExt::now_or_never(analysis::handle_semantic_tokens_full(
-            &compute_pool::ComputePool,
-            source.into(),
-            tree,
-            query,
-            Some(id),
-            Some(self.languages.capture_mappings()),
-            self.languages.clone(),
-            false,
-            None,
-            Some(cancel.clone()),
-        ))
-        .ok_or(())?;
-        if self.failed() || cancel.is_cancelled() {
-            return Err(());
-        }
-        // The engine also returns None for a valid empty token stream.
-        let Some(result) = result else {
-            return Ok(Vec::new());
-        };
-        let SemanticTokensResult::Tokens(tokens) = result else {
-            return Err(());
-        };
-        self.tokens_left = self.tokens_left.checked_sub(tokens.data.len()).ok_or(())?;
-        decode(source, &tokens.data, palette)
+        self.captures.paint(
+            &self.languages,
+            &id,
+            source,
+            &tree,
+            outer_diff,
+            palette,
+            cancel,
+        )
     }
-
-    fn failed(&self) -> bool {
-        preferences::failed()
-            || self
-                .languages
-                .loads
-                .load(std::sync::atomic::Ordering::Relaxed)
-                > MAX_LOADS
-    }
-}
-
-fn advance(text: &str, mut at: usize, mut units: u32) -> Result<usize> {
-    for c in text[at..].chars() {
-        if units == 0 {
-            break;
-        }
-        if matches!(c, '\r' | '\n') {
-            return Err(());
-        }
-        units = units.checked_sub(c.len_utf16() as u32).ok_or(())?;
-        at += c.len_utf8();
-    }
-    (units == 0).then_some(at).ok_or(())
-}
-
-// Decode monotonically, validating even unstyled tokens. Deltas on the same
-// line are relative to the previous start, but our cursor is already at its end.
-fn decode(text: &str, tokens: &[SemanticToken], palette: &Palette) -> Result<Vec<Span>> {
-    if tokens.len() > text.len() {
-        return Err(());
-    }
-    let mut spans = Vec::new();
-    spans.try_reserve_exact(tokens.len()).map_err(|_| ())?;
-    let mut cursor = 0;
-    let mut previous = 0;
-    for t in tokens {
-        if t.length == 0 || t.token_modifiers_bitset >> analysis::LEGEND_MODIFIERS.len() != 0 {
-            return Err(());
-        }
-        let style = *palette.semantic.get(t.token_type as usize).ok_or(())?;
-        let gap = if t.delta_line == 0 {
-            t.delta_start.checked_sub(previous).ok_or(())?
-        } else {
-            for _ in 0..t.delta_line {
-                cursor += text[cursor..].find('\n').ok_or(())? + 1;
-            }
-            t.delta_start
-        };
-        let start = advance(text, cursor, gap)?;
-        let end = advance(text, start, t.length)?;
-        if style != 0 {
-            spans.push(Span { start, end, style });
-        }
-        previous = t.length;
-        cursor = end;
-    }
-    Ok(spans)
 }
 
 fn stdout_is_pipe() -> bool {
@@ -505,8 +421,8 @@ pub unsafe extern "C" fn biro_tokens(
     let previous = std::panic::take_hook();
     std::panic::set_hook(Box::new(|_| {}));
     let result = std::panic::catch_unwind(|| -> Result<i64> {
-        preferences::begin();
-        let cancel = cancel::CancelToken::default();
+        let _document = preferences::begin();
+        let cancel = cancel::CancelToken::begin();
         let string = |ptr: *const u8, len: u64| {
             if ptr.is_null() || len > MAX_INPUT as u64 {
                 return Err(());

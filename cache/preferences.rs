@@ -5,15 +5,31 @@ use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
-// The CLI owns one synchronous document at a time. Injection workers share
+// The CLI owns one synchronous document at a time. Projection and injection loads share
 // its budget and can report a fatal failure even when upstream caches a miss.
 const QUERY_LIMIT: usize = 8 << 20;
+static LOADS: AtomicUsize = AtomicUsize::new(0);
 static QUERY_BYTES: AtomicUsize = AtomicUsize::new(0);
 static FAILED: AtomicBool = AtomicBool::new(false);
 
-pub fn begin() {
+#[must_use]
+pub struct Document;
+
+impl Drop for Document {
+    fn drop(&mut self) {
+        unsafe extern "C" {
+            fn biro_close_query_dir();
+        }
+        // SAFETY: this releases only the current thread's cache descriptor.
+        unsafe { biro_close_query_dir() };
+    }
+}
+
+pub fn begin() -> Document {
+    LOADS.store(0, Ordering::Relaxed);
     QUERY_BYTES.store(0, Ordering::Relaxed);
     FAILED.store(false, Ordering::Relaxed);
+    Document
 }
 
 pub fn fail() {
@@ -22,6 +38,14 @@ pub fn fail() {
 
 pub fn failed() -> bool {
     FAILED.load(Ordering::Relaxed)
+}
+
+pub fn charge_load() -> bool {
+    if failed() || LOADS.fetch_add(1, Ordering::Relaxed) >= crate::MAX_LOADS {
+        fail();
+        return false;
+    }
+    true
 }
 
 fn charge(bytes: usize) -> io::Result<()> {
@@ -43,11 +67,15 @@ pub fn trusted(meta: &std::fs::Metadata) -> bool {
     meta.is_file() && meta.mode() & 0o022 == 0 && (meta.uid() == uid || meta.uid() == 0)
 }
 
-pub fn read_query(path: &Path) -> io::Result<String> {
-    let file = std::fs::File::options()
+pub fn open(path: &Path) -> io::Result<std::fs::File> {
+    std::fs::File::options()
         .read(true)
         .custom_flags(libc::O_NONBLOCK | libc::O_NOCTTY)
-        .open(path)?;
+        .open(path)
+}
+
+pub fn read_query(path: &Path) -> io::Result<String> {
+    let file = open(path)?;
     let meta = file.metadata()?;
     if !meta.is_file() {
         return Err(io::ErrorKind::InvalidData.into());
@@ -67,21 +95,13 @@ pub fn read_query(path: &Path) -> io::Result<String> {
 
 fn user() -> Option<config::WorkspaceSettings> {
     let path = config::user::user_config_path()?;
-    if !path.is_absolute() || !path.is_file() {
+    if !path.is_absolute() {
         return None;
     }
     let home = dirs::home_dir();
     let home = home.as_deref().and_then(Path::to_str);
     let env = |key: &str| std::env::var(key).ok();
-    let files = settings::load_discovered_startup_config(
-        None,
-        settings::StartupFilePolicy::Strict,
-        home,
-        env,
-    );
-    if files.fatal_error.is_some() {
-        return None;
-    }
+    let files = settings::user_layers(&path, home, env)?;
     let mut ws = settings::load_settings(None, None, home, env, Some(files))
         .settings
         .ok()?;

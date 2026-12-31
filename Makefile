@@ -28,6 +28,8 @@ integration: all
 	$(PYTHON) -B verification/cli.py --real
 	$(PYTHON) -B verification/detection.py
 	$(PYTHON) -B verification/injection.py
+	$(PYTHON) -B verification/capture.py
+	$(PYTHON) -B verification/asset_safety.py
 	$(PYTHON) -B verification/toml.py
 	$(PYTHON) -B verification/cache.py $(BIN)
 

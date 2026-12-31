@@ -198,7 +198,7 @@ def run(root, cached):
             # Two Python queries fit together, but adding Rust exceeds
             # 128 KiB. Rust should survive and both Python entries should go.
             python_query.write_text('"def" @keyword\n' + padding)
-            python_query.with_name("bindings.scm").write_text("(identifier) @unused\n" + padding)
+            python_query.with_name("injections.scm").write_text("(identifier) @unused\n" + padding)
             cmd = [private, "--color=always", other, source, "-", source]
             expected = (python_line, first)
         if case in ("reuse", "saturated"):

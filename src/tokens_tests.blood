@@ -22,6 +22,15 @@ test "fixed SGR parameters, theme indices, RGB, reset and underline" {
     assert (out.to_str() ?? "") == expected
 }
 
+test "strike uses bit 30 only in a nonempty span" {
+    let words: Vec<u32> = [0,1,0x40000000, 1,1,0x71000006]
+    let expected = "\x1b[9ma\x1b[0m\x1b[3;4;9;36mb\x1b[0m"
+    assert (output_size("ab", words) ?? 0) == expected.len()
+    let out = std.bytes.Bytes.new()
+    render("ab", words, mut out)
+    assert (out.to_str() ?? "") == expected
+}
+
 test "preserve leading, intervening and trailing source including CRLF and tabs" {
     let text = "🚀a\r\n\tb!"
     let words: Vec<u32> = [4,1,0x01000007, 8,1,0x01000008]
@@ -37,7 +46,7 @@ test "reject incomplete triples, overlaps, reordered ranges, split scalars or CR
     let cases: Vec<Vec<u32>> = [
         [0], [0,6,s,0], [0,0,s], [0,5,s], [0,2,s], [2,2,s], [5,1,s],
         [0,4,s,0,4,s], [0,6,s,4,2,s], [4,2,s,0,4,s], [0,4,s,4,3,s],
-        [0,6,0], [0,6,1], [0,6,0x40000000], [0,6,0x01000100],
+        [0,6,0], [0,6,1], [0,6,0x80000000], [0,6,0x43000000], [0,6,0x01000100],
         [0,6,0x03000000], [0,6,0xFFFFFFFF], [0xFFFFFFFF,1,s], [4,0xFFFFFFFF,s],
     ]
     for words in cases { assert output_size("🚀\r\n", words).is_none() }

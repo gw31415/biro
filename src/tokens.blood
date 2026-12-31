@@ -19,7 +19,7 @@ priv fn mode(options: Options) -> u64 {
 }
 
 priv fn valid_style(style: u32) -> bool {
-    if style >= PTX { return false }
+    if style >= CVT { return false }
     let kind = (style >> 24) & 3
     let value = style & 0xFFFFFF
     kind == 2 || (kind == 1 && value < 256) || (kind == 0 && value == 0)
@@ -28,10 +28,10 @@ priv fn valid_style(style: u32) -> bool {
 priv fn sgr(style: u32, mut out: std.bytes.Bytes) {
     out.push_str("\x1b[")
     let sep = false
-    for bit in 0..4 {
+    for bit in 0..5 {
         if (style & (0x04000000u32 << bit.to_u32())) != 0 {
             if sep { out.push_byte(59) }
-            out.push_byte(49 + bit.to_u8())
+            if bit == 4 { out.push_byte(57) } else { out.push_byte(49 + bit.to_u8()) }
             sep = true
         }
     }
@@ -119,7 +119,7 @@ priv fn digits(byte: u32) -> u64 {
 // CSI and 'm', plus one separator between successive parameters.
 priv fn sgr_size(style: u32) -> u64 {
     let size: u64 = 2
-    for bit in 0..4 {
+    for bit in 0..5 {
         if (style & (0x04000000u32 << bit.to_u32())) != 0 { size += 2 }
     }
     let kind = (style >> 24) & 3

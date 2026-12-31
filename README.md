@@ -61,7 +61,7 @@ make install PREFIX="$HOME/.local"
 export PATH="$HOME/.local/bin:$PATH"
 ```
 
-導入するのは `bin/biro` だけ。開発時は `build/bin/biro` を直接使える。実行時は kakehashi 1.1.0 をプロセス内で呼び出し、外部コマンドや常駐サーバーを必要としない。
+導入するのは `bin/biro` だけ。開発時は `build/bin/biro` を直接使える。kakehashi 1.1.0 の言語判定、パーサとクエリの管理、埋め込み言語の再帰探索を上流のソースのまま静的に組み込む。表示時に外部コマンドや常駐サーバーは不要。
 
 ### コードの着色
 
@@ -74,6 +74,19 @@ printf 'fn main() { let n = 42; }\n' | biro --color=always -l rust
 ```
 
 標準のデータ領域を使うか、導入時と表示時に同じ絶対パスを `KAKEHASHI_DATA_DIR` に指定する。表示時の自動取得は無効。クエリの静的解析結果だけを `$XDG_CACHE_HOME/biro/queries-v1` に保存する。既定の親ディレクトリは Linux で `~/.cache`、macOS で `~/Library/Caches`。キャッシュを使えない場合は再計算する。
+
+### Markdown を読む
+
+見出しなどのブロックには `markdown`、強調やリンクなど行内の構文には `markdown_inline` を導入する。コードフェンス内も着色するには、そこに指定された言語（例 `rust`）も導入する。
+
+```sh
+kakehashi language install markdown
+kakehashi language install markdown_inline
+biro README.md
+printf '%s\n' '# 見出し' '**強調** と [リンク](https://example.org)' | biro --color=always -l markdown
+```
+
+標準のクエリと既定のテーマで、見出しは青の太字、強調は太字、リンクのラベルと URL は下線付きのシアンになる。埋め込み言語が未導入でも、解析できた外側の装飾は残る。
 
 ### kakehashi の設定と埋め込み言語
 
@@ -101,17 +114,27 @@ queries = [{ path = "rust-additions.scm", kind = "injections" }]
 printf '%s\n' '--- old' '+++ new' '@@ -1 +1 @@' '-let x = 1;' '+let x = 2;' | biro -l diff --color=always
 ```
 
-この例はファイル名にかかわらず全追加行を一行ずつ解析する。埋め込みで色が付く部分は旧新の断片から得た色より優先し、増減記号と変更箇所の下線は保つ。複数行にまたがる構文には、既定の区間ごとの解析が向いている。
+この例はファイル名にかかわらず全追加行を一行ずつ解析する。差分全体の埋め込みで指定した装飾（明示的な解除を含む）を旧新の断片から得た装飾より優先し、増減記号と変更箇所の下線は保つ。複数行にまたがる構文には、既定の区間ごとの解析が向いている。
 
 ### テーマ
 
-設定なしで使える。配色を変える場合は `$XDG_CONFIG_HOME/tree-sitter/config.json`（既定は `~/.config/tree-sitter/config.json`）の `theme` に、例えば次のように指定する。
+本文の色は Tree-sitter の着色クエリが返すキャプチャ名から直接決まる。配色を変える場合は `$XDG_CONFIG_HOME/tree-sitter/config.json`（既定は `~/.config/tree-sitter/config.json`）の `theme` に、例えば次のように指定する。
 
 ```json
-{"theme":{"keyword":{"color":"purple","bold":true},"diff.minus":160,"diff.plus":"#00af5f"}}
+{
+  "theme": {
+    "markup.heading": {"color": "purple", "bold": true},
+    "markup.link.url": {"color": "blue", "underline": true},
+    "keyword": {"color": "purple", "bold": true},
+    "diff.minus": 160,
+    "diff.plus": "#00af5f"
+  }
+}
 ```
 
-[対応するキーと装飾](DESIGN.md#配色)は Tree-sitter CLI の一部。本文は kakehashi のトークン種別を使う。
+キーには先頭の `@` を付けない。`@markup.heading.1` なら `markup.heading.1` → `markup.heading` → `markup` の順にテーマを探し、指定がなければ同じ順で既定の装飾を探す。`{}` は装飾を解除する。重なる範囲では前景色を一つ選び、太字と斜体などは組み合わせる。[配色と優先順位](DESIGN.md#配色)
+
+**旧テーマからの移行**　kakehashi の semantic token 用の `captureMappings` は配色に使わない。例えば `@function.method` には旧キー `method` を `function.method` に、`@function.macro` には `macro` を `function.macro` に書き換える。`keyword` などキャプチャ名と同じキーはそのまま使える。
 
 ## 任意の fish 関数
 

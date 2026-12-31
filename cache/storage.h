@@ -74,6 +74,21 @@ static int biro_dir(void) {
     return dir;
 }
 
+// Only the synchronous CLI thread compiles queries. Pin the directory for
+// one document, including all projections. Recheck it on each read/write.
+static _Thread_local int biro_document_dir = -1;
+
+void biro_close_query_dir(void) {
+    if (biro_document_dir >= 0) close(biro_document_dir);
+    biro_document_dir = -1;
+}
+
+static bool biro_private_dir(int fd) {
+    struct stat st;
+    return fd >= 0 && !fstat(fd, &st) && S_ISDIR(st.st_mode) &&
+           st.st_uid == geteuid() && (st.st_mode & 0777) == 0700;
+}
+
 static bool biro_key_ok(const char *key) {
     return key && strspn(key, "0123456789abcdefABCDEF") == 64 && !key[64];
 }
@@ -86,7 +101,7 @@ static bool biro_file_ok(const struct stat *st) {
 
 static uint8_t *biro_read(int dir, const char *key, size_t *len) {
     *len = 0;
-    if (dir < 0 || !biro_key_ok(key)) return NULL;
+    if (!biro_private_dir(dir) || !biro_key_ok(key)) return NULL;
     int fd = openat(dir, key, O_RDONLY | O_NONBLOCK | O_NOFOLLOW | O_CLOEXEC);
     if (fd < 0) return NULL;
     struct stat st;
@@ -111,7 +126,7 @@ static uint8_t *biro_read(int dir, const char *key, size_t *len) {
 // Concurrent writers may race to replace a key. Readers only see a complete
 // file. No fsync is needed because a lost or corrupt entry is recomputed.
 static void biro_write(int dir, const char *key, const uint8_t *data, size_t len) {
-    if (dir < 0 || !biro_key_ok(key) || !data || !len || len > BIRO_FILE_MAX) return;
+    if (!biro_private_dir(dir) || !biro_key_ok(key) || !data || !len || len > BIRO_FILE_MAX) return;
     struct stat st;
     if (fstatat(dir, key, &st, AT_SYMLINK_NOFOLLOW) == 0) {
         if (!biro_file_ok(&st)) return;

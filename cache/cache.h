@@ -116,15 +116,18 @@ static bool biro_checksum(const uint8_t key[32], const uint8_t *data, size_t siz
 
 static bool biro_analyze(TSQuery *q, unsigned *error, const char *src, uint32_t len) {
     uint8_t key[32];
-    int dir = biro_dir();
-    if (dir < 0) return ts_query__analyze_patterns(q, error);
-
-    if (!biro_identity(q->language, src, len, key)) {
-        close(dir);
+    if (biro_document_dir < 0) biro_document_dir = biro_dir();
+    int dir = biro_document_dir;
+    if (dir < 0 || !biro_identity(q->language, src, len, key))
         return ts_query__analyze_patterns(q, error);
-    }
+
+    static const char hex[] = "0123456789abcdef";
     char name[65];
-    for (unsigned i = 0; i < 32; i++) snprintf(name + i * 2, 3, "%02x", key[i]);
+    for (unsigned i = 0; i < 32; i++) {
+        name[2 * i] = hex[key[i] >> 4];
+        name[2 * i + 1] = hex[key[i] & 15];
+    }
+    name[64] = 0;
     size_t size;
     uint8_t *record = biro_read(dir, name, &size);
     uint8_t check[32];
@@ -144,6 +147,5 @@ static bool biro_analyze(TSQuery *q, unsigned *error, const char *src, uint32_t 
             free(payload);
         }
     }
-    close(dir);
     return valid;
 }

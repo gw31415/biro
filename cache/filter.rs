@@ -22,15 +22,24 @@ impl<'a> Line<'a> {
             if casei && (!value.is_ascii() || seen[128..].contains(&true)) {
                 return true;
             }
-            return value.bytes().all(|b| seen[b as usize] ||
-                (casei && (seen[b.to_ascii_lowercase() as usize] ||
-                           seen[b.to_ascii_uppercase() as usize])));
+            return value.bytes().all(|b| {
+                seen[b as usize]
+                    || (casei
+                        && (seen[b.to_ascii_lowercase() as usize]
+                            || seen[b.to_ascii_uppercase() as usize]))
+            });
         }
         if !casei {
             return self.text.contains(value);
         }
-        value.is_empty() || !value.is_ascii() || !self.text.is_ascii() ||
-            self.text.as_bytes().windows(value.len()).any(|w| w.eq_ignore_ascii_case(value.as_bytes()))
+        value.is_empty()
+            || !value.is_ascii()
+            || !self.text.is_ascii()
+            || self
+                .text
+                .as_bytes()
+                .windows(value.len())
+                .any(|w| w.eq_ignore_ascii_case(value.as_bytes()))
     }
 }
 
@@ -70,4 +79,44 @@ impl Regex {
         }
         self.inner.is_match(line.text)
     }
+}
+
+pub struct FirstLines<'a>(Vec<(Regex, &'a str)>);
+
+impl<'a> FirstLines<'a> {
+    pub fn new(patterns: &[(&str, &'a str)]) -> Self {
+        Self(
+            patterns
+                .iter()
+                .map(|&(re, id)| (Regex::new(re.to_owned()), id))
+                .collect(),
+        )
+    }
+
+    pub fn scan(&self, first: &str, cancelled: impl Fn() -> bool) -> Option<Option<&'a str>> {
+        let line = Line::new(first.strip_prefix('\u{feff}').unwrap_or(first));
+        for (pattern, id) in &self.0 {
+            if cancelled() {
+                return None;
+            }
+            if pattern.is_match(&line) {
+                return Some(Some(id));
+            }
+        }
+        Some(None)
+    }
+}
+
+pub fn lookup<'a>(tokens: &[(&str, &'a str)], token: &str) -> Option<&'a str> {
+    let lower;
+    let key = if token.bytes().any(|b| b.is_ascii_uppercase()) {
+        lower = token.to_ascii_lowercase();
+        lower.as_str()
+    } else {
+        token
+    };
+    tokens
+        .binary_search_by_key(&key, |&(token, _)| token)
+        .ok()
+        .map(|i| tokens[i].1)
 }

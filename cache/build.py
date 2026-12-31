@@ -69,6 +69,60 @@ def prefilter_states(query):
 """ + search)
 
 
+def assemble(source):
+    # Preserve the upstream module layout (including private submodules).
+    # Only the separate staticlib crate sees the CLI's boundary adapters.
+    upstream = source / "upstream"
+    src = source / "src"
+    language = src / "language"
+    for path in HERE.glob("*.rs"):
+        if path.stem in ("build", "metadata"):
+            folder = source
+        elif path.stem in ("coordinator", "heuristic", "loader", "query_loader"):
+            folder = language
+        elif path.stem in ("content", "discovery"):
+            folder = language / "injection"
+        else:
+            folder = src
+        folder.mkdir(parents=True, exist_ok=True)
+        shutil.copyfile(path, folder / path.name)
+    original = upstream / "src"
+    for path in original.rglob("*.rs"):
+        dest = src / path.relative_to(original)
+        if not dest.exists():
+            dest.parent.mkdir(parents=True, exist_ok=True)
+            dest.symlink_to(path)
+
+    # include! resolves the coordinator's nested mod next to the included file.
+    core = language / "core"
+    core.mkdir()
+    (core / "coordinator.rs").symlink_to(original / "language/coordinator.rs")
+    (core / "install_reload.rs").symlink_to(original / "language/coordinator/install_reload.rs")
+
+    # Reuse the locked graph and package version, with no bins or benches.
+    manifest = (upstream/"Cargo.toml").read_text()
+    deps = manifest[manifest.index("[dependencies]"):manifest.index("[[bench]]")]
+    (source/"Cargo.toml").write_text(
+        manifest[:manifest.index("default-run")].replace('name = "kakehashi"', 'name = "biro-tokens"')
+        + '[lib]\ncrate-type = ["staticlib"]\nname = "biro_tokens"\npath = "src/native.rs"\n'
+        + '[build-dependencies]\ndashmap = "6"\nfancy-regex = "=0.16.2"\n'
+        + 'syntect = { version = "5", default-features = false, features = ["dump-create", "regex-fancy", "parsing"] }\n'
+        + 'two-face = { version = "0.5", default-features = false, features = ["syntect-default-fancy"] }\n'
+        + '[patch.crates-io]\ntree-sitter = { path = "../tree-sitter" }\n'
+        + deps.replace("[dependencies]\n", '[dependencies]\nfancy-regex = "=0.16.2"\nlibc = "0.2"\n' + VIEW_DEPS))
+    lock = source/"Cargo.lock"
+    shutil.copyfile(upstream/"Cargo.lock", lock)
+    replace(lock, 'name = "kakehashi"', 'name = "biro-tokens"')
+    replace(lock, ' "env_logger",\n "filetime",', ' "env_logger",\n "fancy-regex",\n "filetime",')
+    replace(lock, ' "insta",\n "libloading",', ' "insta",\n "libc",\n "libloading",')
+    replace(lock, ' "ulid",\n "ureq",', ' "ulid",\n "unicode-segmentation",\n "ureq",')
+    with lock.open("a") as f:
+        f.write(VIEW_LOCK)
+
+    replace(source/"Cargo.lock", 'source = "registry+https://github.com/rust-lang/crates.io-index"\n'
+            f'checksum = "{DIGEST}"\n', "")
+
+
 def prepare(stage):
     source = stage / "server"
     tree = stage / "tree-sitter"
@@ -82,188 +136,17 @@ def prepare(stage):
     archive = stage / "source.tar"
     subprocess.run(["git", "-C", BASE, "archive", "-o", archive, REV], check=True)
     with tarfile.open(archive) as tar:
-        tar.extractall(source, filter="data")
+        tar.extractall(source/"upstream", filter="data")
     archive.unlink()
-    # The default palette indexes this legend directly. Review its mapping when upgrading.
-    legend = source / "src/analysis/semantic/legend.rs"
-    if hashlib.sha256(legend.read_bytes()).hexdigest() != "0a578a028b8077839b8e0c324e9006edf5c3556aa33df3dac7a8e1e28669f84a":
-        raise RuntimeError("review semantic token legend before updating kakehashi")
     home = Path(os.environ.get("CARGO_HOME", Path.home()/".cargo"))
     host = subprocess.check_output(["rustc", "-vV"], text=True).split("host: ")[1].splitlines()[0]
-    subprocess.run(["cargo", "fetch", "--locked", "--target", host], cwd=source, check=True)
+    subprocess.run(["cargo", "fetch", "--locked", "--target", host], cwd=source/"upstream", check=True)
     crate = next(f for f in (home / "registry/cache").glob(f"*/{CRATE}.crate")
                  if hashlib.sha256(f.read_bytes()).hexdigest() == DIGEST)
     with tarfile.open(crate) as tar:
         tar.extractall(stage, filter="data")
     (stage / CRATE).rename(tree)
-    for name in ("native.rs", "preferences.rs", "filter.rs", "palette.rs", "view.rs", "pair.rs", "patch.rs"):
-        shutil.copyfile(HERE/name, source/"src"/name)
-    # Compile only detection metadata into the CLI and prefilter impossible
-    # first-line matches. Preserve kakehashi's syntax priority and real regexes.
-    with (source/"build.rs").open("a") as f:
-        f.write((HERE/"metadata.rs").read_text())
-    replace(source/"build.rs", "fn main() {", 'fn main() {\n'
-            '    metadata(&PathBuf::from(env::var_os("OUT_DIR").unwrap()).join("syntax.bin"));')
-    # Reuse the engine's checkpoints without a watchdog thread. A native
-    # grammar or blocking filesystem call can still overrun this deadline.
-    cancel = source/"src/cancel.rs"
-    replace(cancel, "pub(crate) struct CancelToken {",
-            "pub(crate) struct CancelToken {\n    pub deadline: std::time::Instant,")
-    replace(cancel, "inner: tokio_util::sync::CancellationToken::new(),",
-            "deadline: std::time::Instant::now() + crate::BUDGET,\n"
-            "            inner: tokio_util::sync::CancellationToken::new(),")
-    replace(cancel, "self.inner.is_cancelled()",
-            "self.inner.is_cancelled() || std::time::Instant::now() >= self.deadline")
-    # A one-shot CLI pays Rayon startup on every invocation. Keep small
-    # injections serial unless many regions or long lines justify the pool.
-    replace(source/"src/analysis/semantic/parallel.rs",
-            "miss_indices.len() >= PARALLEL_THRESHOLD {",
-            "miss_indices.len() >= PARALLEL_THRESHOLD"
-            " && (host_text.len() >= 2048 || miss_indices.len() >= 64) {")
-    heuristic = source/"src/language/heuristic.rs"
-    replace(heuristic, "use syntect::parsing::{Regex, SyntaxSet};",
-            "use syntect::parsing::SyntaxSet;\nuse crate::filter::Regex;")
-    scan = "    for pattern in first_line_patterns(first_line) {"
-    replace(heuristic, scan, "    let line = &crate::filter::Line::new(line);\n" + scan)
-    replace(heuristic, "LazyLock::new(two_face::syntax::extra_newlines)",
-            'LazyLock::new(|| syntect::dumps::from_uncompressed_data('
-            'include_bytes!(concat!(env!("OUT_DIR"), "/syntax.bin"))).expect("validated syntax metadata"))')
-    # The upstream startup reader uses O_NONBLOCK, fstat and a size cap.
-    # Apply the same ownership checks as for the palette to all TOML layers.
-    settings = source/"src/lsp/settings.rs"
-    replace(settings, "if !metadata.is_file() {", "if !crate::preferences::trusted(&metadata) {")
-    replace(settings, "options.custom_flags(nix::libc::O_NONBLOCK);",
-            "options.custom_flags(libc::O_NONBLOCK | libc::O_NOCTTY);")
-    queries = source/"src/language/query_loader.rs"
-    for arg in ("path", "&normalized_path"):
-        replace(queries, f"fs::read_to_string({arg})", f"crate::preferences::read_query({arg})")
-    loader = source/"src/language/loader.rs"
-    # Both upstream caches require the canonical path. Resolve it once.
-    replace(loader, "let library = immortal_library(&normalized_path)?;",
-            "let library = immortal_library(&cache_key.1)?;")
-    replace(loader, "let key = resolved_library_path(normalized_path);",
-            "let key = normalized_path.to_path_buf();")
-    replace(loader, "let normalized_path = path.clean();",
-            """if !path.is_absolute() || !path.is_file() {
-            return Err(ParserLoadError::CacheError("not a regular parser file".into()));
-        }
-        let normalized_path = path.clean();""")
-    # Each document gets a fresh coordinator. Keep the upstream base map, query
-    # merging and parser loading, but defer configured loads until requested.
-    # Count parser attempts from both paths against the same budget.
-    coordinator = source/"src/language/coordinator.rs"
-    # Share only kakehashi's exact (grammar, resolved query text) memo.
-    for declaration in ("type CompiledQueries = HashMap<",
-                        "compiled_queries: Arc<Mutex<CompiledQueries>>,"):
-        replace(coordinator, declaration, "pub(crate) " + declaration)
-    replace(coordinator, "    language_registry: LanguageRegistry,",
-            "    pub(crate) loads: std::sync::atomic::AtomicUsize,\n"
-            "    configured: HashMap<String, LanguageSettings>,\n"
-            "    language_registry: LanguageRegistry,")
-    replace(coordinator, "            language_registry: LanguageRegistry::new(),",
-            "            loads: Default::default(),\n"
-            "            configured: Default::default(),\n"
-            "            language_registry: LanguageRegistry::new(),")
-    marker = "    /// Ensure a language parser is loaded, attempting dynamic load if needed."
-    replace(coordinator, marker, """    pub(crate) fn configure_once(&mut self, settings: WorkspaceSettings) {
-        self.config_store.update_from_settings(&settings);
-        self.build_base_map(&settings.languages);
-        self.configured = settings.languages;
-    }
-
-""" + marker)
-    # Candidate-only LSP detection normally collapses aliases before loading.
-    # Preserve derived parser/query overrides for files and projected sides.
-    body = coordinator.read_text()
-    start = body.index("    pub(crate) fn candidate_language_for_document(")
-    end = body.index("    /// Possible document grammars", start)
-    detect = body[start:end]
-    replace(coordinator, detect, detect.replace("self.resolve_base(", "self.document_base(") + """
-    pub(crate) fn raw_extension(&self, path: &str, id: &str) -> bool {
-        Path::new(path).extension().and_then(|e| e.to_str()) == Some(id)
-            && !self.configured.contains_key(id)
-            && super::heuristic::detect_from_token(id).is_none()
-    }
-
-    fn document_base(&self, id: &str) -> Option<String> {
-        if self.configured.get(id).is_some_and(|c| c.queries.is_some() || c.parser.is_some()) {
-            return Some(id.to_owned());
-        }
-        self.grammar_base(id)
-    }
-
-    // Match load_derived_language_inner: a self-referencing, parserless
-    // base supplies settings only. Its children use their own grammars.
-    fn grammar_base(&self, id: &str) -> Option<String> {
-        self.resolve_base(id).filter(|base| {
-            self.configured.get(base).is_none_or(|c| should_eager_load_language(base, c))
-        })
-    }
-
-    pub(crate) fn derives_from_diff(&self, id: &str) -> bool {
-        let mut base = self.grammar_base(id);
-        for _ in 0..crate::MAX_LOADS {
-            let Some(name) = base else { return false; };
-            if name == "diff" {
-                return true;
-            }
-            base = self.grammar_base(&name);
-        }
-        false
-    }
-
-""")
-    marker = "        if search_paths.is_empty() {"
-    replace(coordinator, marker, """        if let Some(config) = self.configured.get(language_id)
-            && should_eager_load_language(language_id, config)
-        {
-            return if config.base.is_some() {
-                self.load_derived_language(language_id, config, &self.configured,
-                    &search_paths, &mut HashSet::new())
-            } else {
-                self.load_single_language(language_id, config, &search_paths)
-            };
-        }
-""" + marker)
-    marker = "        visited.insert(lang_name.to_string());"
-    replace(queries, marker, """        if visited.len() >= crate::MAX_LOADS {
-            crate::preferences::fail();
-            return Err(QueryLoadError::NotFound);
-        }
-""" + marker)
-    marker = "        let inserted = visiting.insert(derived_name.to_string());"
-    replace(coordinator, marker, """        if self.loads.fetch_add(1, std::sync::atomic::Ordering::Relaxed) >= crate::MAX_LOADS {
-            return LanguageLoadResult::default();
-        }
-""" + marker)
-    # The coordinator records configured failures as misses, potentially
-    # discarding their events. Remember an actual broken library separately.
-    marker = "                    if !matches!(lib_path.try_exists(), Ok(false)) {"
-    replace(coordinator, marker, marker + "\n                        crate::preferences::fail();")
-    marker = "        let library_path =\n            QueryLoader::resolve_library_path"
-    replace(coordinator, marker, """        if self.loads.fetch_add(1, std::sync::atomic::Ordering::Relaxed) >= crate::MAX_LOADS {
-            return Err(LanguageLoadResult::default());
-        }
-""" + marker)
-
-    replace(source/"Cargo.toml", "[dependencies]\n",
-            '[dependencies]\nfancy-regex = "=0.16.2"\nlibc = "0.2"\n' + VIEW_DEPS)
-    lock = source/"Cargo.lock"
-    replace(lock, ' "env_logger",\n "filetime",', ' "env_logger",\n "fancy-regex",\n "filetime",')
-    replace(lock, ' "insta",\n "libloading",', ' "insta",\n "libc",\n "libloading",')
-    replace(lock, ' "ulid",\n "ureq",', ' "ulid",\n "unicode-segmentation",\n "ureq",')
-    with lock.open("a") as f:
-        f.write(VIEW_LOCK)
-
-    replace(source/"Cargo.toml", "[package]\n", "[package]\nautolib = false\n")
-    with (source/"Cargo.toml").open("a") as f:
-        f.write('\n[build-dependencies]\nfancy-regex = "=0.16.2"\n'
-                'syntect = { version = "5", default-features = false, features = ["dump-create", "regex-fancy", "parsing"] }\n'
-                'two-face = { version = "0.5", default-features = false, features = ["syntect-default-fancy"] }\n')
-        f.write('\n[lib]\ncrate-type = ["staticlib"]\nname = "biro_tokens"\npath = "src/native.rs"\n')
-        f.write('\n[patch.crates-io]\ntree-sitter = { path = "../tree-sitter" }\n')
-    replace(source/"Cargo.lock", 'source = "registry+https://github.com/rust-lang/crates.io-index"\n'
-            f'checksum = "{DIGEST}"\n', "")
+    assemble(source)
     # A short regex can expand into a large automaton. Check actual compiled
     # text predicates, including negated and any-match variants.
     replace(tree/"binding_rust/lib.rs", "impl Query {", """impl Query {

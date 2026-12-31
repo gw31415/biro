@@ -2,6 +2,11 @@
 
     python3 verification/speed.py BEFORE AFTER --quick
     python3 verification/speed.py BEFORE AFTER --cases ascii pipe dense -n 21
+    python3 verification/speed.py BEFORE AFTER --cases captures -n 13
+    python3 verification/speed.py BEFORE AFTER --cases rust-macros -n 5
+
+The captures group additionally requires Markdown, Markdown inline, HTML and
+JavaScript. Both binaries must color embedded code. AFTER must style markup.
 
 Escaping workloads use --color=always to exercise the viewer on non-TTY output.
 Color cases need installed Rust, Python and TOML assets. Inherit KAKEHASHI_DATA_DIR
@@ -17,6 +22,7 @@ import os
 from pathlib import Path
 import random
 import re
+import resource
 import shutil
 import statistics
 import subprocess
@@ -27,6 +33,9 @@ MIB = 1 << 20
 PLAIN = ("small", "ascii", "japanese", "punctuation", "crlf", "sparse", "invalid", "runs",
          "utf8", "hostile", "dense", "binary", "files256")
 COLOR = ("plain-text", "over-limit", "rust", "diff", "toml", "rust64", "mixed64", "diff32")
+MARKDOWN = ("md", "md100", "md-html-js")
+CAPTURES = ("rust-small", "diff-auto", "diff1000", "comment", "rust5000", *MARKDOWN)
+CAPTURE_CASES = (*CAPTURES, "rust-macros")
 OPTIONAL = ("pipe", "outpipe", "small-out", "rare", "sparse-files", "ansi",
             "short-sgr", "short-runs", "short-lines", "short-gaps", "short-unicode", "jp-crlf")
 ASCII = b"0123456\t89abcde\n" * 4096
@@ -58,8 +67,40 @@ def patch(i):
     return (f"--- a.rs\n+++ b.rs\n@@ -1 +1 @@\n-let x{i} = 1;\n+let x{i} = 2;\n").encode()
 
 
+def capture_fixture(name):
+    from probe import PATCH
+
+    rust = b"fn main() { let n = 1; }\n"
+    markdown = (b"# Heading\n\n**bold** and *italic* with [link](https://example.org) and `inline`.\n\n"
+                b"> quoted\n\n```rust\nlet x = 42;\n```\n")
+    flags = ["--color=always"]
+    if name == "diff-auto":
+        return PATCH.encode(), flags, {LET: 2}
+    if name == "diff1000":
+        data = b"--- x.rs\n+++ y.rs\n@@ -0,0 +1,1000 @@\n" + b"+let x = 2;\n"*1000
+        return data, flags + ["-l", "diff"], {LET: 1000, b"\x1b[32m+": 1000}
+    if name in MARKDOWN:
+        flags += ["-l", "markdown"]
+        if name == "md-html-js":
+            data = b"# Heading\n\n> ```html\n> <script>const x=42;\n> alert(x)</script>\n> ```\n"
+            return data, flags, {b"35mconst\x1b[0m": 1, b"34malert\x1b[0m": 1}
+        n = 100 if name == "md100" else 1
+        return markdown * n, flags, {LET: n}
+    flags += ["-l", "rust"]
+    if name == "rust-macros":
+        line = b'fn main() { let n = 1; println!("{}", n); }\n'
+        return line * 5000, flags, {LET: 5000, b"\x1b[35mfn": 5000, b'\x1b[33m"{}"': 5000}
+    if name == "comment":
+        return b"//" + b"x" * (MIB - 2), flags, {b"\x1b[2m//": 1}
+    n = 5000 if name == "rust5000" else 1
+    return rust * n, flags, {LET: n, b"\x1b[35mfn": n}
+
+
 def fixture(name, root, size_mib=None):
     # Return input, expected visible bytes, file operands, flags and required SGR counts.
+    if name in CAPTURE_CASES:
+        data, flags, markers = capture_fixture(name)
+        return data, data, [], flags, markers
     flags = ["--color=always" if name in COLOR else "--color=never"]
     files, markers = [], {}
     if name in ("files256", "rust64", "mixed64"):
@@ -188,12 +229,28 @@ def prepare(name, binaries, root, env, case):
             out.seek(0)
             if markers:
                 raw = out.read()
+                if i and name in MARKDOWN:
+                    markers = markers.copy()
+                    count = 100 if name == "md100" else 1
+                    markers[b"\x1b[1;34m# Heading"] = count
+                    if name == "md-html-js":
+                        markers[b"34m<script>\x1b[0m"] = 1
+                    else:
+                        markers[b"\x1b[1m**bold**"] = count
+                        markers[b"\x1b[4;36m[link](https://example.org)"] = count
                 for token, count in markers.items():
                     if raw.count(token) != count:
                         raise RuntimeError(f"{name} {binaries[i]}: expected {count} x {token!r}")
                 if re.sub(rb"\x1b\[[0-9;]+m", b"", raw) != expected:
                     raise RuntimeError(f"{name} {binaries[i]}: changed source")
-                if i and raw != reference:
+                if name == "rust-macros":
+                    # Only the legacy semantic path uses keyword purple for this macro.
+                    macro = b"\x1b[34mprintln!\x1b[0m"
+                    if not i:
+                        raw = raw.replace(b"\x1b[35mprintln!\x1b[0m", macro)
+                    if raw.count(macro) != 5000:
+                        raise RuntimeError(f"{name} {binaries[i]}: unexpected macro style")
+                if i and name not in MARKDOWN and raw != reference:
                     raise RuntimeError(f"{name}: highlighting differs")
                 reference = raw
             elif any(out.read(MIB) != expected[j:j+MIB] for j in range(0, len(expected), MIB)) or out.read(1):
@@ -202,20 +259,28 @@ def prepare(name, binaries, root, env, case):
     return run
 
 
+def child_ms():
+    usage = resource.getrusage(resource.RUSAGE_CHILDREN)
+    return (usage.ru_utime + usage.ru_stime) * 1000
+
+
 def benchmark(name, binaries, root, env, pairs, sink):
     case = fixture(name, root)
     size = len(case[0])
     run = prepare(name, binaries, root, env, case)
-    times = [[], []]
+    times, cpu = [[], []], [[], []]
     for pair in range(pairs):
         for i in (pair % 2, 1 - pair % 2):
+            start = child_ms()
             times[i].append(run(i, sink))
+            cpu[i].append(child_ms() - start)
     med = list(map(statistics.median, times))
     print(f"{name:<12} {size:>9}", end="")
     for samples, ms in zip(times, med):
         p90 = sorted(samples)[(9 * pairs - 1) // 10]
         print(f"  {ms:8.3f} {p90:8.3f} {size*1000/MIB/ms:9.3f}", end="")
-    print(f"  {med[0]/med[1]:6.2f}x", flush=True)
+    before, after = map(statistics.median, cpu)
+    print(f"  {med[0]/med[1]:6.2f}x  {before:8.3f} {after:8.3f}", flush=True)
 
 
 def main():
@@ -224,7 +289,8 @@ def main():
     parser.add_argument("after", type=Path)
     parser.add_argument("--quick", action="store_true", help="3 pairs instead of 9")
     parser.add_argument("-n", type=int, help="override pair count")
-    parser.add_argument("--cases", nargs="+", choices=("plain", "color", *OPTIONAL, *PLAIN, *COLOR),
+    groups = {"plain": PLAIN, "color": COLOR, "captures": CAPTURES}
+    parser.add_argument("--cases", nargs="+", choices=(*groups, *CAPTURE_CASES, *OPTIONAL, *PLAIN, *COLOR),
                         default=["plain", "color"])
     args = parser.parse_args()
     pairs = args.n if args.n is not None else (3 if args.quick else 9)
@@ -232,9 +298,12 @@ def main():
         parser.error("-n must be positive")
     binaries = [path.resolve(strict=True) for path in (args.before, args.after)]
     cases = dict.fromkeys(name for group in args.cases
-                          for name in {"plain": PLAIN, "color": COLOR}.get(group, (group,)))
-    print(f"pairs={pairs}, median and nearest-rank p90 in ms, input MiB/s")
-    print("case             bytes    before      p90     MiB/s     after      p90     MiB/s  speedup")
+                          for name in groups.get(group, (group,)))
+    print(f"pairs={pairs}, warm alternating runs, wall median and nearest-rank p90 in ms, "
+          "input MiB/s, child CPU median in ms")
+    if set(CAPTURE_CASES).intersection(cases):
+        print("captures: stdin pipe → /dev/null, --color=always, including process startup")
+    print("case             bytes    before      p90     MiB/s     after      p90     MiB/s  speedup  cpu-prev cpu-next")
     with tempfile.TemporaryDirectory() as tmp, open(os.devnull, "wb") as sink:
         root = Path(tmp).resolve()
         env = dict(os.environ, XDG_CONFIG_HOME=str(root / "config"), XDG_CACHE_HOME=str(root / "cache"))
