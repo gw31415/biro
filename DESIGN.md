@@ -1,4 +1,4 @@
-# biro 0.1.0 の設計
+# biro 0.1.1 の設計
 
 [使い方](README.md) · [検証手順](verification/RESULTS.md) · [レビュー](REVIEW.md)
 
